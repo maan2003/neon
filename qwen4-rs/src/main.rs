@@ -2,6 +2,8 @@ mod chat;
 mod elf;
 mod engine;
 mod exl3;
+#[cfg(feature = "iroh")]
+mod iroh_transport;
 mod json;
 mod kfd;
 mod loader;
@@ -607,6 +609,15 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 cfg.dpm_idle_secs = args[i + 1].parse::<u64>().map_err(|e| e.to_string())?.max(1);
                 i += 2;
             }
+            "--iroh" => {
+                cfg.iroh_enabled = true;
+                i += 1;
+            }
+            "--iroh-state" if i + 1 < args.len() => {
+                cfg.iroh_enabled = true;
+                cfg.iroh_state_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
             other => return Err(format!("unknown --serve flag '{}'", other)),
         }
     }
@@ -692,6 +703,10 @@ fn main() {
         "--run-engine" => cmd_run_engine(&args, false),
         "--generate" => cmd_run_engine(&args, true),
         "--serve" => cmd_serve(&args),
+        #[cfg(feature = "iroh")]
+        cmd @ ("--iroh-id" | "--iroh-pair" | "--iroh-approve" | "--iroh-revoke" | "--iroh-clients") => {
+            iroh_transport::cmd_iroh_ctl(cmd, &args)
+        }
         "--bench-megakernel" => cmd_bench_megakernel(&args),
         _ => {
             usage();

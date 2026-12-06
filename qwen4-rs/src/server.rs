@@ -389,6 +389,8 @@ pub struct ServerConfig {
     pub warmup_tokens: usize,
     pub dpm_card: Option<PathBuf>,
     pub dpm_idle_secs: u64,
+    pub iroh_enabled: bool,
+    pub iroh_state_dir: Option<PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -416,6 +418,8 @@ impl Default for ServerConfig {
             warmup_tokens: 0,
             dpm_card: None,
             dpm_idle_secs: 30,
+            iroh_enabled: false,
+            iroh_state_dir: None,
         }
     }
 }
@@ -1645,9 +1649,16 @@ pub fn run_openai_server(mut engine: Qwen4RustEngine, cfg: ServerConfig) -> Resu
     enum BoundListener {
         Tcp(TcpListener),
         Unix(UnixListener, UnixSocketGuard),
+        IrohOnly,
     }
 
-    let (listener, local_addr, listen_uri) = if let Some(sock_path) = parse_unix_socket_path(&cfg.bind_addr) {
+    let iroh_only = cfg.bind_addr == "iroh";
+    let iroh_enabled = cfg.iroh_enabled || iroh_only;
+    let iroh_state_dir = cfg.iroh_state_dir.clone();
+
+    let (listener, local_addr, listen_uri) = if iroh_only {
+        (BoundListener::IrohOnly, "iroh".to_string(), "iroh".to_string())
+    } else if let Some(sock_path) = parse_unix_socket_path(&cfg.bind_addr) {
         if let Some(parent) = sock_path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
@@ -1737,6 +1748,31 @@ pub fn run_openai_server(mut engine: Qwen4RustEngine, cfg: ServerConfig) -> Resu
         }),
     });
 
+    #[cfg(feature = "iroh")]
+    let iroh_handle = if iroh_enabled {
+        let state_dir = match iroh_state_dir {
+            Some(d) => d,
+            None => crate::iroh_transport::default_state_dir()?,
+        };
+        let s_iroh = Arc::clone(&shared);
+        let h = crate::iroh_transport::spawn_iroh_server(
+            state_dir,
+            move |stream| {
+                handle_connection(Arc::clone(&s_iroh), stream);
+            },
+        )?;
+        eprintln!("[qwen4-rs serve] PQ iroh + rho-iroh-auth active on {}", h.endpoint_spec);
+        Some(h)
+    } else {
+        None
+    };
+
+    #[cfg(not(feature = "iroh"))]
+    if iroh_enabled {
+        let _ = iroh_state_dir;
+        return Err("qwen4-rs was compiled without the `iroh` feature".to_string());
+    }
+
     while !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
         match &listener {
             BoundListener::Tcp(tl) => match tl.accept() {
@@ -1769,10 +1805,17 @@ pub fn run_openai_server(mut engine: Qwen4RustEngine, cfg: ServerConfig) -> Resu
                     std::thread::sleep(Duration::from_millis(100));
                 }
             },
+            BoundListener::IrohOnly => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
     }
 
     eprintln!("[qwen4-rs serve] Shutdown signal received; draining active request & cleaning up...");
+    #[cfg(feature = "iroh")]
+    if let Some(h) = iroh_handle {
+        h.shutdown();
+    }
     // Wait for any in-flight GPU inference turn to finish cleanly before exit
     let _drain = shared.session.lock();
     if let Some(ref d) = dpm {
