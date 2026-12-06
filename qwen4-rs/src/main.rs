@@ -3,7 +3,7 @@ mod elf;
 mod engine;
 mod exl3;
 #[cfg(feature = "iroh")]
-mod iroh_transport;
+mod rho_backend;
 mod json;
 mod kfd;
 mod loader;
@@ -705,7 +705,7 @@ fn main() {
         "--serve" => cmd_serve(&args),
         #[cfg(feature = "iroh")]
         cmd @ ("--iroh-id" | "--iroh-pair" | "--iroh-approve" | "--iroh-revoke" | "--iroh-clients") => {
-            iroh_transport::cmd_iroh_ctl(cmd, &args)
+            rho_backend::cmd_iroh_ctl(cmd, &args)
         }
         "--bench-megakernel" => cmd_bench_megakernel(&args),
         _ => {

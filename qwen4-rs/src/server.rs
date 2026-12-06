@@ -917,25 +917,25 @@ fn parse_template_opts(req: &Json) -> ChatTemplateOptions {
 // Shared Server State + Request Handler
 // ---------------------------------------------------------------------------
 
-struct EngineSession {
-    engine: Qwen4RustEngine,
-    prev: Option<PrevTurnState>,
-    stop_ids: Vec<u32>,
-    im_end_id: u32,
+pub(crate) struct EngineSession {
+    pub(crate) engine: Qwen4RustEngine,
+    pub(crate) prev: Option<PrevTurnState>,
+    pub(crate) stop_ids: Vec<u32>,
+    pub(crate) im_end_id: u32,
 }
 
 // SAFETY: All KFD file descriptors and mmap pointers in `Qwen4RustEngine` are process-global,
 // and `EngineSession` is accessed exclusively under `Mutex<EngineSession>`.
 unsafe impl Send for EngineSession {}
 
-struct SharedServer {
-    cfg: ServerConfig,
-    max_context: usize,
-    drafter: String,
-    created_ts: u64,
-    req_counter: AtomicU64,
-    dpm: Option<Arc<DpmController>>,
-    session: Mutex<EngineSession>,
+pub(crate) struct SharedServer {
+    pub(crate) cfg: ServerConfig,
+    pub(crate) max_context: usize,
+    pub(crate) drafter: String,
+    pub(crate) created_ts: u64,
+    pub(crate) req_counter: AtomicU64,
+    pub(crate) dpm: Option<Arc<DpmController>>,
+    pub(crate) session: Mutex<EngineSession>,
 }
 
 fn handle_chat_completions<S: ClientStream>(
@@ -1752,16 +1752,14 @@ pub fn run_openai_server(mut engine: Qwen4RustEngine, cfg: ServerConfig) -> Resu
     let iroh_handle = if iroh_enabled {
         let state_dir = match iroh_state_dir {
             Some(d) => d,
-            None => crate::iroh_transport::default_state_dir()?,
+            None => crate::rho_backend::default_state_dir()?,
         };
         let s_iroh = Arc::clone(&shared);
-        let h = crate::iroh_transport::spawn_iroh_server(
-            state_dir,
-            move |stream| {
-                handle_connection(Arc::clone(&s_iroh), stream);
-            },
-        )?;
-        eprintln!("[qwen4-rs serve] PQ iroh + rho-iroh-auth active on {}", h.endpoint_spec);
+        let h = crate::rho_backend::spawn_rho_server(state_dir, s_iroh)?;
+        eprintln!(
+            "[qwen4-rs serve] rho-inference-server (PQ iroh + senax + zstd) active on {}",
+            h.endpoint_spec()
+        );
         Some(h)
     } else {
         None

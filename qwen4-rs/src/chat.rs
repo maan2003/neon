@@ -795,6 +795,47 @@ impl Qwen4StreamParser {
         deltas
     }
 
+    /// While streaming the first `<tool_call><function=exec><parameter=code>...</parameter>`,
+    /// returns `(call_id, safe_code_prefix)` so callers can stream raw Python code deltas live
+    /// without waiting for `</tool_call>`.
+    pub fn peek_live_exec_code(&self) -> Option<(String, &str)> {
+        if self.state != ParserState::Tool || !self.calls.is_empty() {
+            return None;
+        }
+        let fn_idx = self.tool_buf.find("<function=")?;
+        let after_fn = &self.tool_buf[fn_idx + "<function=".len()..];
+        let fn_gt = after_fn.find('>')?;
+        if after_fn[..fn_gt].trim() != "exec" {
+            return None;
+        }
+        let body = &after_fn[fn_gt + 1..];
+        let p_idx = body.find("<parameter=code>")?;
+        let mut after_p = &body[p_idx + "<parameter=code>".len()..];
+        if after_p.is_empty() {
+            return None; // Wait to see whether a leading '\n' follows `<parameter=code>`.
+        }
+        if let Some(stripped) = after_p.strip_prefix('\n') {
+            after_p = stripped;
+        }
+        let safe = if let Some(end_idx) = after_p.find("</parameter>") {
+            let mut slice = &after_p[..end_idx];
+            if let Some(stripped) = slice.strip_suffix('\n') {
+                slice = stripped;
+            }
+            slice
+        } else {
+            // Hold back any suffix that might start `</parameter>` or a trailing `\n` before it.
+            let mut hold = partial_tag_suffix_len(after_p, &["</parameter>"]);
+            let rem = &after_p[..after_p.len() - hold];
+            if rem.ends_with('\n') {
+                hold += 1;
+            }
+            &after_p[..after_p.len() - hold]
+        };
+        let call_id = format!("{}0", self.call_prefix);
+        Some((call_id, safe))
+    }
+
     pub fn assistant_message(&self) -> Json {
         let mut entries = vec![
             ("role".to_string(), Json::Str("assistant".to_string())),
