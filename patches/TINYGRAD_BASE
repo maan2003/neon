@@ -1,0 +1,3 @@
+TINYGRAD_REMOTE=https://github.com/tinygrad/tinygrad.git
+TINYGRAD_COMMIT=e00991b5b37bf20c589ebc04a9f311500303f69a
+TINYGRAD_SUBJECT=remove CFGContext [PR] (#19740)

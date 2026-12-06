@@ -1,0 +1,23 @@
+# Rust build artifacts
+qwen4-rs/target/
+**/target/
+
+# Python caches & backups
+__pycache__/
+*.py[cod]
+*.bak
+*.bak*
+*.orig
+*.rej
+
+# Cloned upstream tinygrad (recreated via scripts/setup_tinygrad.sh)
+qwen4-tg/tinygrad/
+
+# Exported AOT bundles, model weights, logs, scratch files
+*.gguf
+*.safetensors
+*.bin
+*.hsaco
+*.log
+*.tmp
+.DS_Store
