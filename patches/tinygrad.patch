@@ -626,7 +626,7 @@ index c591656..624cc52 100644
      if w.uop.axis is not None or xi.uop.axis is not None or w.dtype not in ok or xi.dtype not in ok or tokens >= 16: return None
      if self.bias is not None and (self.bias.uop.axis is not None or self.bias.dtype not in ok): return None
      out_dt = least_upper_dtype(w.dtype, x.dtype)
-@@ -280,10 +340,22 @@ def sink_attention(q:Tensor, k:Tensor, v:Tensor, mask:Tensor|None, sink:Tensor|N
+@@ -280,10 +340,25 @@ def sink_attention(q:Tensor, k:Tensor, v:Tensor, mask:Tensor|None, sink:Tensor|N
      mask = (Tensor.zeros(1, 1, T, S, dtype=q.dtype, buffer=False) if mask is None else mask).expand(B, H, T, S).cat(sink.expand(B, H, T, 1), dim=-1)
    return q.scaled_dot_product_attention(k, v, attn_mask=mask, enable_gqa=True)
  
@@ -637,7 +637,10 @@ index c591656..624cc52 100644
 +    import ctypes as _ctypes
 +    from tinygrad.device import Buffer as _Buf, BufferSpec as _BSpec
 +    nbytes = prod(shape) * dtype.itemsize
-+    buf = _Buf(device, nbytes, options=_BSpec(host=True, cpu_access=True, nolru=True), preallocate=True)
++    try:
++      buf = _Buf(device, nbytes, options=_BSpec(host=True, cpu_access=True, nolru=True), preallocate=True)
++    except BlockingIOError:
++      buf = _Buf(device, nbytes, options=_BSpec(host=True, uncached=True, cpu_access=True, nolru=True), preallocate=True)
 +    _ctypes.memset(buf.host.addr, 0, nbytes)
 +    return Tensor(UOp.from_buffer(buf, dtype)).reshape(*shape)
 +  return Tensor.zeros(*shape, dtype=dtype, device=device)

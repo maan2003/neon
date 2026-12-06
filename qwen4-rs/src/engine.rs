@@ -301,10 +301,41 @@ pub fn verify_stochastic_sparse(
     (n_accepted, bonus)
 }
 
-/// Convert `rdna3_compact_topk_topp_sample` `(N, 2, M)` packed f32 output into sparse `(ids, probs)`.
-pub fn unpack_rdna3_qpacked(raw_f32: &[f32], n_slots: usize, compact_m: usize) -> (Vec<Vec<i32>>, Vec<Vec<f32>>) {
+/// Explicitly write back and invalidate dirty CPU L1/L2/L3 cache lines for a
+/// freshly written `moe_ram_bank` expert range so non-snooping `AMD:1` APU
+/// (`HostUserptr`) never observes torn/stale DRAM after a CPU swap burst.
+#[inline]
+unsafe fn flush_cpu_cache_lines(ptr: *const u8, len: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let start = (ptr as usize) & !63usize;
+        let end = (ptr as usize).saturating_add(len);
+        let mut addr = start;
+        while addr < end {
+            core::arch::x86_64::_mm_clflush(addr as *const u8);
+            addr += 64;
+        }
+        core::arch::x86_64::_mm_sfence();
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (ptr, len);
+        fence(Ordering::SeqCst);
+    }
+}
+
+/// Convert `rdna3_compact_topk_topp_sample` `(N, 2, M)` packed f32 output into
+/// sparse `(ids, probs, nan_slot_mask)` where bit `s` of `nan_slot_mask` is set
+/// whenever slot `s` produced empty/NaN probabilities (`i0 == -1` or no finite
+/// positive entries).
+pub fn unpack_rdna3_qpacked(
+    raw_f32: &[f32],
+    n_slots: usize,
+    compact_m: usize,
+) -> (Vec<Vec<i32>>, Vec<Vec<f32>>, u32) {
     let mut t_ids = Vec::with_capacity(n_slots);
     let mut t_probs = Vec::with_capacity(n_slots);
+    let mut nan_slot_mask = 0u32;
     let stride = 2 * compact_m;
     for s in 0..n_slots {
         let base = s * stride;
@@ -313,34 +344,33 @@ pub fn unpack_rdna3_qpacked(raw_f32: &[f32], n_slots: usize, compact_m: usize) -
         let mut r_ids = Vec::with_capacity(compact_m);
         let mut r_ps = Vec::with_capacity(compact_m);
         for (&pv, &iv) in ps.iter().zip(ids.iter()) {
-            if pv > 0.0 && iv >= 0.0 {
+            if pv.is_finite() && pv > 0.0 && iv.is_finite() && iv >= 0.0 {
                 r_ids.push(iv as i32);
                 r_ps.push(pv);
             }
         }
         if r_ids.is_empty() {
-            use std::sync::atomic::{AtomicUsize, Ordering as AOrd};
-            static NAN_WARNS: AtomicUsize = AtomicUsize::new(0);
+            if s < 32 {
+                nan_slot_mask |= 1u32 << s;
+            }
             let fallback_id = if !ids.is_empty() && ids[0].is_finite() && ids[0] >= 0.0 {
                 ids[0] as i32
             } else {
                 0
             };
-            if NAN_WARNS.fetch_add(1, AOrd::Relaxed) < 3 {
-                let p0 = ps.first().copied().unwrap_or(f32::NAN);
-                let i0 = ids.first().copied().unwrap_or(f32::NAN);
-                eprintln!(
-                    "[qwen4-rs WARN] unpack_rdna3_qpacked slot {} had empty/NaN probs (p0={}, i0={}) -> fallback tok={}",
-                    s, p0, i0, fallback_id
-                );
-            }
+            let p0 = ps.first().copied().unwrap_or(f32::NAN);
+            let i0 = ids.first().copied().unwrap_or(f32::NAN);
+            eprintln!(
+                "[qwen4-rs WARN] unpack_rdna3_qpacked slot {} had empty/NaN probs (p0={}, i0={}) -> fallback tok={}",
+                s, p0, i0, fallback_id
+            );
             r_ids.push(fallback_id);
             r_ps.push(1.0);
         }
         t_ids.push(r_ids);
         t_probs.push(r_ps);
     }
-    (t_ids, t_probs)
+    (t_ids, t_probs, nan_slot_mask)
 }
 
 /// Sample first token from full `[vocab_size]` f32 logits (exact greedy if `T <= 0`, top-k + top-p if `T > 0`).
@@ -1224,8 +1254,9 @@ impl MoESwapWorker {
                         for &(rb_ptr, vb_ptr, stg_ptr, eb) in &sw.projs {
                             unsafe {
                                 std::ptr::copy_nonoverlapping(rb_ptr as *const u8, vb_ptr as *mut u8, eb);
-                                fence(Ordering::Release);
+                                crate::kfd::wc_sfence();
                                 std::ptr::copy_nonoverlapping(stg_ptr as *const u8, rb_ptr as *mut u8, eb);
+                                flush_cpu_cache_lines(rb_ptr as *const u8, eb);
                             }
                         }
                         for &(sm_ptr, val) in &sw.slot_writes {
@@ -1234,6 +1265,7 @@ impl MoESwapWorker {
                             }
                         }
                     }
+                    crate::kfd::wc_sfence();
                     fence(Ordering::SeqCst);
                 }
 
@@ -3095,7 +3127,7 @@ impl Qwen4RustEngine {
             // Preallocate batched SDMA6 staging (up to 16 experts × ~1.7 MiB = ~27 MiB HostUncachedGtt) + signal!
             let max_batch = 16usize;
             let stg_bytes = (max_batch * max_3proj_bytes.max(4096)).max(4096);
-            let sdma_stg = rt.devices[0].alloc(stg_bytes, AllocKind::HostUserptr)?;
+            let sdma_stg = rt.devices[0].alloc(stg_bytes, AllocKind::HostUncachedGtt)?;
             let mut sdma_sig = rt.devices[0].alloc(64, AllocKind::HostUncachedGtt)?;
             sdma_sig.slice_mut()?.fill(0);
 
@@ -4015,6 +4047,7 @@ impl Qwen4RustEngine {
         };
 
         let mut sdma = Sdma6Builder::new();
+        sdma.memory_barrier(); // Flush any prior CPU ReBAR writes into AMD:0 VRAM before SDMA6 reads!
         let mut pending: Vec<(PlannedBankSwap, Vec<usize>)> = Vec::with_capacity(planned.len());
         let mut cur_stg_off = 0usize;
 
@@ -4089,6 +4122,7 @@ impl Qwen4RustEngine {
                         rb_ptr.add(sw.hot_ram_slot * eb),
                         eb,
                     );
+                    flush_cpu_cache_lines(rb_ptr.add(sw.hot_ram_slot * eb), eb);
                 }
             }
 
@@ -4254,6 +4288,7 @@ impl Qwen4RustEngine {
             }
         };
         let mut sdma = Sdma6Builder::new();
+        sdma.memory_barrier(); // Flush any prior CPU ReBAR writes into AMD:0 VRAM before SDMA6 reads!
         let mut pending: Vec<(PlannedBankSwap, Vec<usize>)> = Vec::with_capacity(planned.len());
         let mut cur_stg_off = 0usize;
         for sw in planned {
@@ -4326,6 +4361,7 @@ impl Qwen4RustEngine {
                 }
             };
             let mut sdma = Sdma6Builder::new();
+            sdma.memory_barrier(); // Flush any prior CPU ReBAR writes into AMD:0 VRAM before SDMA6 reads!
             let mut pending: Vec<(PlannedBankSwap, Vec<usize>)> = Vec::with_capacity(planned.len());
             let mut cur_stg_off = 0usize;
             for sw in planned {
@@ -5449,7 +5485,22 @@ impl Qwen4RustEngine {
                 verify_ns += tv.as_nanos();
 
                 let raw_qp = self.read_f32_slot(&ver_out_slot, t_sz * 2 * compact_m)?;
-                let (mut t_ids, mut t_probs) = unpack_rdna3_qpacked(&raw_qp, t_sz, compact_m);
+                let (mut t_ids, mut t_probs, nan_slot_mask) =
+                    unpack_rdna3_qpacked(&raw_qp, t_sz, compact_m);
+                if nan_slot_mask != 0 {
+                    eprintln!(
+                        "[qwen4-rs ERR] NaN tree-verify logits at pos={} round={} t_sz={} sparse={} mask={:#x} moe_swaps={}",
+                        pos, rounds, t_sz, use_sparse_tree, nan_slot_mask, moe_swaps
+                    );
+                    if (nan_slot_mask & 1) != 0 {
+                        let _ = self.join_multi_bank_moe();
+                        self.cached_ids.clear();
+                        return Err(format!(
+                            "NaN tree-verify logits at pos={} round={} t_sz={} mask={:#x}",
+                            pos, rounds, t_sz, nan_slot_mask
+                        ));
+                    }
+                }
                 if cfg.min_p > 0.0 {
                     apply_min_p_sparse(&mut t_ids, &mut t_probs, cfg.min_p);
                 }
@@ -5953,21 +6004,46 @@ impl Qwen4RustEngine {
                 verify_ns += tv.as_nanos();
 
                 let raw_qp = self.read_f32_slot(&ver_out_slot, (k_cur + 1) * 2 * compact_m)?;
-                let (mut t_ids, mut t_probs) = unpack_rdna3_qpacked(&raw_qp, k_cur + 1, compact_m);
+                let (mut t_ids, mut t_probs, nan_slot_mask) =
+                    unpack_rdna3_qpacked(&raw_qp, k_cur + 1, compact_m);
+                if nan_slot_mask != 0 {
+                    eprintln!(
+                        "[qwen4-rs ERR] NaN verify logits at pos={} round={} k={} sparse={} mask={:#x} anchor={} moe_swaps={}",
+                        pos, rounds, k_cur, use_sparse_runner, nan_slot_mask, anchor, moe_swaps
+                    );
+                    if (nan_slot_mask & 1) != 0 {
+                        let _ = self.join_multi_bank_moe();
+                        self.cached_ids.clear();
+                        return Err(format!(
+                            "NaN verify logits at pos={} round={} k={} mask={:#x}",
+                            pos, rounds, k_cur, nan_slot_mask
+                        ));
+                    }
+                }
                 if cfg.min_p > 0.0 {
                     apply_min_p_sparse(&mut t_ids, &mut t_probs, cfg.min_p);
                 }
-                if is_pld_round {
-                    verify_pld_point_mass_sparse(draft_ids, &t_ids, &t_probs, || rng.next_u24_f64())
+                let clean_k = if nan_slot_mask != 0 {
+                    (nan_slot_mask.trailing_zeros() as usize).saturating_sub(1).min(k_cur)
                 } else {
-                    let u_acc: Vec<f64> = (0..k_cur).map(|_| rng.next_u24_f64()).collect();
+                    k_cur
+                };
+                if is_pld_round {
+                    verify_pld_point_mass_sparse(
+                        &draft_ids[..clean_k],
+                        &t_ids[..=clean_k],
+                        &t_probs[..=clean_k],
+                        || rng.next_u24_f64(),
+                    )
+                } else {
+                    let u_acc: Vec<f64> = (0..clean_k).map(|_| rng.next_u24_f64()).collect();
                     let u_fin = rng.next_u24_f64();
                     verify_stochastic_sparse(
-                        draft_ids,
-                        cand_ids,
-                        q_rows,
-                        &t_ids,
-                        &t_probs,
+                        &draft_ids[..clean_k],
+                        &cand_ids[..clean_k],
+                        &q_rows[..clean_k],
+                        &t_ids[..=clean_k],
+                        &t_probs[..=clean_k],
                         &u_acc,
                         u_fin,
                         cfg.block_verification,
@@ -7135,16 +7211,20 @@ mod tests {
 
     #[test]
     fn test_unpack_rdna3_qpacked() {
-        // 2 slots, compact_m = 4: [probs(4), ids(4)] per slot
+        // 3 slots, compact_m = 4: [probs(4), ids(4)] per slot
         let raw = vec![
             0.6, 0.4, 0.0, 0.0, 100.0, 200.0, -1.0, -1.0,
             0.0, 0.0, 0.0, 0.0, 42.0, -1.0, -1.0, -1.0,
+            0.05263157, 0.05263157, 0.0, 0.0, -1.0, -1.0, -1.0, -1.0,
         ];
-        let (ids, ps) = unpack_rdna3_qpacked(&raw, 2, 4);
+        let (ids, ps, nan_mask) = unpack_rdna3_qpacked(&raw, 3, 4);
         assert_eq!(ids[0], vec![100, 200]);
         assert_eq!(ps[0], vec![0.6, 0.4]);
         assert_eq!(ids[1], vec![42]);
         assert_eq!(ps[1], vec![1.0]);
+        assert_eq!(ids[2], vec![0]);
+        assert_eq!(ps[2], vec![1.0]);
+        assert_eq!(nan_mask, 0b110);
     }
 
     #[test]

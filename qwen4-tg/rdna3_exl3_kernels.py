@@ -109,8 +109,10 @@ typedef unsigned int u4_a4 __attribute__((ext_vector_type(4), aligned(4)));
 typedef unsigned int h2_t;
 
 static inline DEVICE_FN h2_t pack_f2_h2(float a, float b) {
-  return ((unsigned int)__builtin_bit_cast(unsigned short, (half)a)) |
-         (((unsigned int)__builtin_bit_cast(unsigned short, (half)b)) << 16u);
+  float ca = (a > 65504.0f) ? 65504.0f : ((a < -65504.0f) ? -65504.0f : a);
+  float cb = (b > 65504.0f) ? 65504.0f : ((b < -65504.0f) ? -65504.0f : b);
+  return ((unsigned int)__builtin_bit_cast(unsigned short, (half)ca)) |
+         (((unsigned int)__builtin_bit_cast(unsigned short, (half)cb)) << 16u);
 }
 
 static inline DEVICE_FN float fdot2_u32(unsigned int a, unsigned int b, float c) {

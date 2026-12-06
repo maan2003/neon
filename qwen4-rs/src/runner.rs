@@ -1955,7 +1955,7 @@ impl AotGraphRunner {
                 }
             }
         }
-        fence(Ordering::Release);
+        crate::kfd::wc_sfence();
 
         for cq in &self.compute_queues {
             let q = rt.devices[cq.dev_idx].ensure_compute_queue()?;

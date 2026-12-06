@@ -190,7 +190,7 @@ fn render_reasoning(reasoning: Option<&Json>) -> String {
     }
 }
 
-fn render_tools(tools: &[Json], out: &mut String) -> Result<(), String> {
+pub(crate) fn render_tools(tools: &[Json], out: &mut String) -> Result<(), String> {
     out.push_str("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
     for tool in tools {
         let Json::Object(_) = tool else {
@@ -219,7 +219,7 @@ fn render_tools(tools: &[Json], out: &mut String) -> Result<(), String> {
     Ok(())
 }
 
-fn render_tool_calls(tool_calls: &[Json], out: &mut String) -> Result<(), String> {
+pub(crate) fn render_tool_calls(tool_calls: &[Json], out: &mut String) -> Result<(), String> {
     for tc in tool_calls {
         let (name, args) = if let Some(fn_obj @ Json::Object(_)) = tc.get_opt("function") {
             let nm = fn_obj.get_opt("name").and_then(|v| v.as_str().ok()).unwrap_or("");

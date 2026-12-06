@@ -2272,20 +2272,21 @@ def _gen_rdna3_q80_hcmix_wmma_dyn(
   tag = f"{'h' if xn_f16 else 'f'}{'h' if out_f16 else 'f'}_{'sym' if has_sym_t else 'stat'}"
   kname = f"rdna3_q80_hcmix_wmma_dyn_{max_bt}x{C}x{dim}_k{in_f}_{tag}"
 
-  if k_tiles % 2 == 0 and k_tiles >= 4:
-    steps_str = f"""  #pragma nounroll
-  for (int kt = 0; kt < {k_tiles}; kt += 2) {{
-    HCMIX_KSTEP(kt, d0, qlo0, qhi0, d1, qlo1, qhi1, 1);
-    HCMIX_KSTEP(kt + 1, d1, qlo1, qhi1, d0, qlo0, qhi0, (kt + 2 < {k_tiles}));
-  }}"""
+  if xn_f16:
+    xn_load_helper = """static __attribute__((device, always_inline)) inline float hcmix_load_xn(
+    const half* __restrict__ xn, size_t idx) {
+  const unsigned int* p32 = (const unsigned int*)xn;
+  unsigned int pair = p32[idx >> 1];
+  unsigned int bits = (idx & 1u) ? (pair >> 16) : (pair & 0xffffu);
+  float out;
+  __asm__("v_cvt_f32_f16 %0, %1" : "=v"(out) : "v"(bits));
+  return out;
+}"""
   else:
-    steps = []
-    for kt in range(k_tiles):
-      cur = kt & 1
-      nxt = cur ^ 1
-      do_pref = 1 if (kt + 1 < k_tiles) else 0
-      steps.append(f"  HCMIX_KSTEP({kt}, d{cur}, qlo{cur}, qhi{cur}, d{nxt}, qlo{nxt}, qhi{nxt}, {do_pref});")
-    steps_str = "\n".join(steps)
+    xn_load_helper = """static __attribute__((device, always_inline)) inline float hcmix_load_xn(
+    const float* __restrict__ xn, size_t idx) {
+  return xn[idx];
+}"""
 
   src_cpp = f"""
 typedef long unsigned int size_t;
@@ -2294,11 +2295,13 @@ typedef half half2 __attribute__((ext_vector_type(2)));
 typedef half half8 __attribute__((ext_vector_type(8)));
 typedef half half16 __attribute__((ext_vector_type(16)));
 typedef float float8 __attribute__((ext_vector_type(8)));
-typedef unsigned int u32x4_a2 __attribute__((ext_vector_type(4), aligned(2)));
-typedef unsigned short u16_a2 __attribute__((aligned(2)));
+typedef unsigned int u32x4 __attribute__((ext_vector_type(4), aligned(4)));
 
-extern "C" __attribute__((device, const)) size_t __ockl_get_local_id(unsigned int);
-extern "C" __attribute__((device, const)) size_t __ockl_get_group_id(unsigned int);
+#define WG_BARRIER() do {{ \\
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup"); \\
+  __builtin_amdgcn_s_barrier(); \\
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup"); \\
+}} while (0)
 
 static __attribute__((device, always_inline)) inline half8 hcmix_deq8(
     unsigned int w0, unsigned int w1, half2 d_h2) {{
@@ -2322,69 +2325,27 @@ static __attribute__((device, always_inline)) inline float hcmix_sigmoid(float x
   return __builtin_amdgcn_rcpf(1.0f + e);
 }}
 
-#define HCMIX_LOAD_BLK(KT_IDX, D_OUT, QLO_OUT, QHI_OUT) do {{ \
-  const unsigned char* _bp = w_row_base + (size_t)((KT_IDX) * 2 + kg_ld) * 34u; \
-  D_OUT = *(const u16_a2*)_bp; \
-  QLO_OUT = *(const u32x4_a2*)(_bp + 2u); \
-  QHI_OUT = *(const u32x4_a2*)(_bp + 18u); \
-}} while (0)
+{xn_load_helper}
 
-#define HCMIX_KSTEP(KT, DC, QLOC, QHIC, DN, QLON, QHIN, DO_PREF) do {{ \
-  half _dh = __builtin_bit_cast(half, (unsigned short)(DC)); \
-  half2 _dh2 = (half2){{_dh, _dh}}; \
-  *(half8*)&B_lds[r_ld][((kg_ld * 4 + 0) ^ r_swz) * 8] = hcmix_deq8((QLOC)[0], (QLOC)[1], _dh2); \
-  *(half8*)&B_lds[r_ld][((kg_ld * 4 + 1) ^ r_swz) * 8] = hcmix_deq8((QLOC)[2], (QLOC)[3], _dh2); \
-  *(half8*)&B_lds[r_ld][((kg_ld * 4 + 2) ^ r_swz) * 8] = hcmix_deq8((QHIC)[0], (QHIC)[1], _dh2); \
-  *(half8*)&B_lds[r_ld][((kg_ld * 4 + 3) ^ r_swz) * 8] = hcmix_deq8((QHIC)[2], (QHIC)[3], _dh2); \
-  __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory"); \
-  __builtin_amdgcn_s_barrier(); \
-  if (DO_PREF) {{ \
-    HCMIX_LOAD_BLK((KT) + 1, DN, QLON, QHIN); \
-  }} \
-  _Pragma("nounroll") \
-  for (int _kk = 0; _kk < 4; ++_kk) {{ \
-    const half* _ap = ds_row_base + (size_t)((KT) * 64 + _kk * 16); \
-    half8 _a0 = *(const half8*)(_ap); \
-    half8 _a1 = *(const half8*)(_ap + 8); \
-    half16 _af = (half16){{ \
-      _a0[0], _a0[1], _a0[2], _a0[3], _a0[4], _a0[5], _a0[6], _a0[7], \
-      _a1[0], _a1[1], _a1[2], _a1[3], _a1[4], _a1[5], _a1[6], _a1[7] \
-    }}; \
-    _Pragma("unroll") \
-    for (int _c = 0; _c < 4; ++_c) {{ \
-      int _br = _c * 16 + col; \
-      int _bswz = _br & 7; \
-      half8 _b0 = *(const half8*)&B_lds[_br][((_kk * 2) ^ _bswz) * 8]; \
-      half8 _b1 = *(const half8*)&B_lds[_br][((_kk * 2 + 1) ^ _bswz) * 8]; \
-      half16 _bf = (half16){{ \
-        _b0[0], _b0[1], _b0[2], _b0[3], _b0[4], _b0[5], _b0[6], _b0[7], \
-        _b1[0], _b1[1], _b1[2], _b1[3], _b1[4], _b1[5], _b1[6], _b1[7] \
-      }}; \
-      acc[_c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_af, _bf, acc[_c]); \
-    }} \
-  }} \
-  if (DO_PREF) {{ \
-    __builtin_amdgcn_s_barrier(); \
-  }} \
-}} while (0)
-
-extern "C" __attribute__((global)) void __attribute__((amdgpu_flat_work_group_size(128, 128), amdgpu_waves_per_eu(10, 16))) {kname}(
+extern "C" __attribute__((global)) void __attribute__((amdgpu_flat_work_group_size(128, 128))) {kname}(
     {out_ty}* __restrict__ out,
     const unsigned char* __restrict__ w_q8,
     const half* __restrict__ ds,
     const {xn_ty}* __restrict__ xn{t_param}) {{
-  const int bm_base = (int)__ockl_get_group_id(0) * 64;
-  const int bd_base = (int)__ockl_get_group_id(1) * 16;
+  const int bm_base = (int)__builtin_amdgcn_workgroup_id_x() * 64;
+  const int bd_base = (int)__builtin_amdgcn_workgroup_id_y() * 16;
   const int t_lim = {t_lim};
   if (bm_base >= t_lim) return;
 
-  const int tid = (int)__ockl_get_local_id(0);
+  const int tid = (int)__builtin_amdgcn_workitem_id_x();
   const int wave_m = tid >> 5;
   const int lane = tid & 31;
   const int col = lane & 15;
   const int lg = lane >> 4;
 
-  __attribute__((shared)) half B_lds[64][64];
+  // Double-buffered LDS + 4B-aligned Q8_0 loads + aligned u32->v_cvt_f32_f16 xn loads
+  // avoid RDNA3 global_load_d16_b16 + v_fma_mix_f32 partial-VGPR/unaligned hazards.
+  __attribute__((shared)) half B_lds[2][64][64];
 
   const int r_ld = tid >> 1;
   const int kg_ld = tid & 1;
@@ -2404,23 +2365,77 @@ extern "C" __attribute__((global)) void __attribute__((amdgpu_flat_work_group_si
     acc[c] = (float8){{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
   }}
 
-  unsigned short d0 = 0, d1 = 0;
-  u32x4_a2 qlo0 = {{0, 0, 0, 0}}, qhi0 = {{0, 0, 0, 0}};
-  u32x4_a2 qlo1 = {{0, 0, 0, 0}}, qhi1 = {{0, 0, 0, 0}};
+  for (int kt = 0; kt < {k_tiles}; ++kt) {{
+    const int buf = kt & 1;
+    const unsigned char* bp = w_row_base + (size_t)(kt * 2 + kg_ld) * 34u;
+    unsigned short dc;
+    u32x4 qlo, qhi;
+    if (kg_ld == 0) {{
+      const unsigned int* p4 = (const unsigned int*)bp;
+      u32x4 v0 = *(const u32x4*)(p4 + 0);
+      u32x4 v1 = *(const u32x4*)(p4 + 4);
+      unsigned int v8 = p4[8];
+      dc = (unsigned short)(v0[0] & 0xffffu);
+      qlo = (u32x4){{
+        (v0[0] >> 16) | (v0[1] << 16),
+        (v0[1] >> 16) | (v0[2] << 16),
+        (v0[2] >> 16) | (v0[3] << 16),
+        (v0[3] >> 16) | (v1[0] << 16),
+      }};
+      qhi = (u32x4){{
+        (v1[0] >> 16) | (v1[1] << 16),
+        (v1[1] >> 16) | (v1[2] << 16),
+        (v1[2] >> 16) | (v1[3] << 16),
+        (v1[3] >> 16) | (v8    << 16),
+      }};
+    }} else {{
+      dc = (unsigned short)((*(const unsigned int*)(bp - 2u)) >> 16);
+      qlo = *(const u32x4*)(bp + 2u);
+      qhi = *(const u32x4*)(bp + 18u);
+    }}
+    half dh = __builtin_bit_cast(half, dc);
+    half2 dh2 = (half2){{dh, dh}};
+    *(half8*)&B_lds[buf][r_ld][((kg_ld * 4 + 0) ^ r_swz) * 8] = hcmix_deq8(qlo[0], qlo[1], dh2);
+    *(half8*)&B_lds[buf][r_ld][((kg_ld * 4 + 1) ^ r_swz) * 8] = hcmix_deq8(qlo[2], qlo[3], dh2);
+    *(half8*)&B_lds[buf][r_ld][((kg_ld * 4 + 2) ^ r_swz) * 8] = hcmix_deq8(qhi[0], qhi[1], dh2);
+    *(half8*)&B_lds[buf][r_ld][((kg_ld * 4 + 3) ^ r_swz) * 8] = hcmix_deq8(qhi[2], qhi[3], dh2);
+    WG_BARRIER();
 
-  HCMIX_LOAD_BLK(0, d0, qlo0, qhi0);
-{steps_str}
+    #pragma nounroll
+    for (int kk = 0; kk < 4; ++kk) {{
+      const half* ap = ds_row_base + (size_t)(kt * 64 + kk * 16);
+      half8 a0 = *(const half8*)(ap);
+      half8 a1 = *(const half8*)(ap + 8);
+      half16 af = (half16){{
+        a0[0], a0[1], a0[2], a0[3], a0[4], a0[5], a0[6], a0[7],
+        a1[0], a1[1], a1[2], a1[3], a1[4], a1[5], a1[6], a1[7]
+      }};
+      #pragma unroll
+      for (int c = 0; c < 4; ++c) {{
+        int br = c * 16 + col;
+        int bswz = br & 7;
+        half8 b0 = *(const half8*)&B_lds[buf][br][((kk * 2) ^ bswz) * 8];
+        half8 b1 = *(const half8*)&B_lds[buf][br][((kk * 2 + 1) ^ bswz) * 8];
+        half16 bf = (half16){{
+          b0[0], b0[1], b0[2], b0[3], b0[4], b0[5], b0[6], b0[7],
+          b1[0], b1[1], b1[2], b1[3], b1[4], b1[5], b1[6], b1[7]
+        }};
+        acc[c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bf, acc[c]);
+      }}
+    }}
+    if (kt >= 1) WG_BARRIER();
+  }}
 
   const int d_out = bd_base + col;
-  #pragma unroll 2
+  #pragma unroll
   for (int i = 0; i < 8; ++i) {{
     const int t = bm_base + wave_m * 16 + i * 2 + lg;
     if (t < t_lim) {{
       float m_acc = 0.0f;
       #pragma unroll
       for (int c = 0; c < 4; ++c) {{
-        float xv = (float)xn[((size_t)t * 4u + (size_t)c) * {dim}u + (size_t)d_out];
-        m_acc += hcmix_sigmoid(acc[c][i]) * xv;
+        float xv = hcmix_load_xn(xn, ((size_t)t * 4u + (size_t)c) * {dim}u + (size_t)d_out);
+        m_acc = __builtin_fmaf(hcmix_sigmoid(acc[c][i]), xv, m_acc);
       }}
       out[(size_t)t * {dim}u + (size_t)d_out] = ({out_ty})(m_acc * {inv_c_lit});
     }}

@@ -955,6 +955,20 @@ pub struct KfdQueue {
     kfd_fd: i32,
 }
 
+/// Hardware store fence draining x86_64 Write-Combining (WC) buffers (`VramRebar`,
+/// `HostUncachedGtt` rings/signals/kernargs/WPTR) before MMIO doorbell writes or
+/// cross-device visibility. `std::sync::atomic::fence(Ordering::Release)` emits
+/// zero instructions on x86_64 and does NOT flush WC buffers!
+#[inline(always)]
+pub fn wc_sfence() {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::x86_64::_mm_sfence();
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    fence(Ordering::SeqCst);
+}
+
 impl KfdQueue {
     /// Submit a PM4 Indirect Buffer command stream to the compute ring and ring doorbell.
     pub fn submit_pm4_ib(&mut self, ib_va: u64, ib_dwords: u32) {
@@ -970,13 +984,14 @@ impl KfdQueue {
             }
         }
         let nxt = p + pkt.len() as u64;
-        fence(Ordering::Release);
+        wc_sfence();
         self.gart.write_u64_volatile(AMD_QUEUE_WPTR_OFF, nxt);
-        fence(Ordering::Release);
+        wc_sfence();
         self.put_value = nxt;
         unsafe {
             ptr::write_volatile(self.doorbell_ptr, nxt);
         }
+        wc_sfence();
     }
 
     /// Submit an SDMA6 packet stream contiguously to the SDMA ring and ring doorbell.
@@ -1000,13 +1015,14 @@ impl KfdQueue {
             ptr::copy_nonoverlapping(dwords.as_ptr(), ring_base.add(start_dw), size_dw);
         }
         let next_put = put_b + ((zero_amt + size_dw) as u64) * 4;
-        fence(Ordering::Release);
+        wc_sfence();
         self.gart.write_u64_volatile(AMD_QUEUE_WPTR_OFF, next_put);
-        fence(Ordering::Release);
+        wc_sfence();
         self.put_value = next_put;
         unsafe {
             ptr::write_volatile(self.doorbell_ptr, next_put);
         }
+        wc_sfence();
         Ok(())
     }
 }
