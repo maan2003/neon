@@ -1577,7 +1577,7 @@ def _gdn_attention_capture(
   # RDNA3 single-pass fused GDN prep + norm-gate (cuts 10+ tiny GDN kernels -> 3 kernels / -60+ barriers!)
   if (
     int(os.environ.get("AMD_FUSED_MICROKERNELS", "1"))
-    and hasattr(block, "attn_qkv_gate")
+    and (hasattr(block, "attn_qkv_gate") or hasattr(block, "attn_qkv"))
     and hasattr(block, "ssm_beta_alpha")
     and B == 1
     and block.head_k_dim % 32 == 0
@@ -1585,11 +1585,17 @@ def _gdn_attention_capture(
     and (_amd_target(x.device) or (0,))[0] == 11
   ):
     from hcq_lab.amd_fused_microkernels import run_amd_gdn_conv_qkv, run_amd_gdn_ba, run_amd_ssm_norm_gate, run_amd_gated_delta_snap, run_amd_gated_delta_snap_ba
-    qkv_gate = block.attn_qkv_gate(x)
+    if hasattr(block, "attn_qkv_gate"):
+      qkv_gate = block.attn_qkv_gate(x)
+      gate_src, gate_off = qkv_gate, block.conv_channels
+    else:
+      qkv_gate = block.attn_qkv(x)
+      gate_src, gate_off = block.attn_gate(x), 0
     ba = block.ssm_beta_alpha(x)
     q, k, v, conv_done, conv_win_done = run_amd_gdn_conv_qkv(
       qkv_gate, block.conv_state, buf.saved_conv_win, block.ssm_conv1d["weight"], pos,
       block.num_k_heads, block.num_v_heads, block.head_k_dim, saved_k=buf.saved_k, saved_v=buf.saved_v,
+      repeat_interleave=bool(unwrap(block.config.ssm).gdn_repeat_interleave),
     )
     use_fused_snap = (
       snap_dep is None
@@ -1635,7 +1641,7 @@ def _gdn_attention_capture(
         k_blks=block.head_k_dim // 32, alpha_k=buf.alpha_k, arch=11,
       ))
     z = run_amd_ssm_norm_gate(
-      core_out, block.ssm_norm.weight, qkv_gate, block.conv_channels,
+      core_out, block.ssm_norm.weight, gate_src, gate_off,
       block.ssm_norm.eps, silu_gate=bool(unwrap(block.config.ssm).silu_gate),
     )
     return block.ssm_out(z.cast(x.dtype) if x.dtype != dtypes.float32 else z)
@@ -1670,10 +1676,11 @@ def _gdn_attention_capture(
 
   q, k, v = conv_out.split([block.q_dim, block.q_dim, block.conv_channels - 2 * block.q_dim], dim=-1)
   q, k = (z.reshape(B, T, block.num_k_heads, block.head_k_dim) for z in (q, k))
-  q, k = (
-    (z.rmsnorm(eps=1e-6 / block.head_k_dim) / block.head_k_dim**0.5).repeat(1, 1, block.num_v_heads // block.num_k_heads, 1)
-    for z in (q, k)
-  )
+  _rep = block.num_v_heads // block.num_k_heads
+  if unwrap(block.config.ssm).gdn_repeat_interleave:
+    q, k = ((z.rmsnorm(eps=1e-6 / block.head_k_dim) / block.head_k_dim**0.5).repeat_interleave(_rep, dim=2) for z in (q, k))
+  else:
+    q, k = ((z.rmsnorm(eps=1e-6 / block.head_k_dim) / block.head_k_dim**0.5).repeat(1, 1, _rep, 1) for z in (q, k))
   v = v.reshape(B, T, block.num_v_heads, block.head_v_dim)
   q, k, v, beta = (z.transpose(1, 2).float() for z in (q, k, v, beta))
   q = q * block.head_k_dim**-0.5
@@ -2163,7 +2170,7 @@ class MTPSpeculativeRunner:
         if self.kv_offloaded_apu:
           self.sparse_chunk_size = min(chunk_size, 128 if self.max_context <= 32768 else 64)
         else:
-          self.sparse_chunk_size = min(chunk_size, 512 if self.max_context <= 32768 else 256)
+          self.sparse_chunk_size = min(chunk_size, int(os.environ.get("QWEN4_SPARSE_CHUNK_CAP", "1024" if self.max_context <= 32768 else "512")))
       else:
         if self.kv_offloaded_apu:
           self.sparse_chunk_size = min(chunk_size, 32 if self.max_context <= 32768 else 16)

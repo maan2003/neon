@@ -249,6 +249,260 @@ impl Qwen4Tokenizer {
         })
     }
 
+    /// Auto-dispatch tokenizer loading: directory -> HuggingFace (`vocab.json` + `merges.txt` +
+    /// `tokenizer.json` / `tokenizer_config.json`), file -> GGUF shard 0.
+    pub fn from_path(path: &Path) -> Result<Self, String> {
+        if path.is_dir() {
+            Self::from_hf_dir(path)
+        } else {
+            Self::from_gguf(path)
+        }
+    }
+
+    /// Load full Qwen4 BPE vocabulary, merges, and special tokens directly from a HuggingFace
+    /// model directory (`vocab.json` + `merges.txt` + `tokenizer.json` / `tokenizer_config.json`)
+    /// with ZERO external dependencies!
+    pub fn from_hf_dir(model_dir: &Path) -> Result<Self, String> {
+        let vocab_path = model_dir.join("vocab.json");
+        let merges_path = model_dir.join("merges.txt");
+        let tok_json_path = model_dir.join("tokenizer.json");
+        let tok_cfg_path = model_dir.join("tokenizer_config.json");
+
+        let byte_dec = build_gpt2_byte_decoder();
+        let mut vocab_entries: Vec<(String, u32)> = Vec::new();
+        let mut merges_raw: Vec<String> = Vec::new();
+        let mut added_specials: Vec<(String, u32)> = Vec::new();
+
+        if vocab_path.is_file() {
+            let txt = std::fs::read_to_string(&vocab_path)
+                .map_err(|e| format!("read {:?}: {}", vocab_path, e))?;
+            let root = crate::json::parse(&txt)?;
+            let obj = root.as_obj()?;
+            vocab_entries.reserve(obj.len());
+            for (k, v) in obj {
+                let id = v.as_u64()? as u32;
+                vocab_entries.push((k.clone(), id));
+            }
+        }
+
+        if merges_path.is_file() {
+            let txt = std::fs::read_to_string(&merges_path)
+                .map_err(|e| format!("read {:?}: {}", merges_path, e))?;
+            for line in txt.lines() {
+                let l = line.trim_end_matches('\r');
+                if l.is_empty() || l.starts_with("#version:") {
+                    continue;
+                }
+                merges_raw.push(l.to_string());
+            }
+        }
+
+        // Extract `added_tokens` (and fallback vocab/merges if vocab.json/merges.txt absent) from tokenizer.json
+        if tok_json_path.is_file() {
+            let txt = std::fs::read_to_string(&tok_json_path)
+                .map_err(|e| format!("read {:?}: {}", tok_json_path, e))?;
+            // Fast path: when vocab.json & merges.txt already loaded, parse ONLY the `added_tokens` array!
+            let need_full_tok_json = vocab_entries.is_empty() || merges_raw.is_empty();
+            let mut parsed_added = false;
+            if !need_full_tok_json {
+                if let Some(pos) = txt.find("\"added_tokens\"") {
+                    if let Some(rel_br) = txt[pos..].find('[') {
+                        let start = pos + rel_br;
+                        let bytes = txt.as_bytes();
+                        let mut depth = 0usize;
+                        let mut in_str = false;
+                        let mut esc = false;
+                        let mut end = None;
+                        for i in start..bytes.len() {
+                            let b = bytes[i];
+                            if in_str {
+                                if esc {
+                                    esc = false;
+                                } else if b == b'\\' {
+                                    esc = true;
+                                } else if b == b'"' {
+                                    in_str = false;
+                                }
+                            } else {
+                                match b {
+                                    b'"' => in_str = true,
+                                    b'[' => depth += 1,
+                                    b']' => {
+                                        depth -= 1;
+                                        if depth == 0 {
+                                            end = Some(i + 1);
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if let Some(e) = end {
+                            if let Ok(arr_val) = crate::json::parse(&txt[start..e]) {
+                                if let Ok(arr) = arr_val.as_arr() {
+                                    for item in arr {
+                                        if let (Ok(id), Ok(content)) = (
+                                            item.get("id").and_then(|v| v.as_u64()),
+                                            item.get("content").and_then(|v| v.as_str()),
+                                        ) {
+                                            added_specials.push((content.to_string(), id as u32));
+                                        }
+                                    }
+                                    parsed_added = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if need_full_tok_json || !parsed_added {
+                let root = crate::json::parse(&txt)?;
+                if !parsed_added {
+                    if let Some(arr_v) = root.get_opt("added_tokens") {
+                        for item in arr_v.as_arr()? {
+                            let id = item.get("id")?.as_u64()? as u32;
+                            let content = item.get("content")?.as_str()?.to_string();
+                            added_specials.push((content, id));
+                        }
+                    }
+                }
+                if vocab_entries.is_empty() {
+                    if let Some(m) = root.get_opt("model") {
+                        if let Some(v) = m.get_opt("vocab") {
+                            for (k, val) in v.as_obj()? {
+                                vocab_entries.push((k.clone(), val.as_u64()? as u32));
+                            }
+                        }
+                    }
+                }
+                if merges_raw.is_empty() {
+                    if let Some(m) = root.get_opt("model") {
+                        if let Some(mg) = m.get_opt("merges") {
+                            for item in mg.as_arr()? {
+                                if let Ok(s) = item.as_str() {
+                                    merges_raw.push(s.to_string());
+                                } else if let Ok(pair) = item.as_arr() {
+                                    if pair.len() == 2 {
+                                        merges_raw.push(format!("{} {}", pair[0].as_str()?, pair[1].as_str()?));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if vocab_entries.is_empty() {
+            return Err(format!("HF model dir {:?} missing vocab.json / tokenizer.json vocab", model_dir));
+        }
+
+        let max_vocab_id = vocab_entries.iter().map(|(_, id)| *id).max().unwrap_or(0);
+        let max_added_id = added_specials.iter().map(|(_, id)| *id).max().unwrap_or(0);
+        let mut vocab_size = (max_vocab_id.max(max_added_id) as usize) + 1;
+
+        // Also check config.json vocab_size (e.g. 248320 padded above max_added_id=248076)
+        let cfg_path = model_dir.join("config.json");
+        if cfg_path.is_file() {
+            if let Ok(ct) = std::fs::read_to_string(&cfg_path) {
+                if let Ok(cj) = crate::json::parse(&ct) {
+                    let tc = cj.get_opt("text_config").unwrap_or(&cj);
+                    if let Some(vs) = tc.get_opt("vocab_size").and_then(|v| v.as_u64().ok()) {
+                        vocab_size = vocab_size.max(vs as usize);
+                    }
+                }
+            }
+        }
+
+        let mut id_to_bytes: Vec<Vec<u8>> = vec![Vec::new(); vocab_size];
+        let mut normal_tokens: HashMap<Vec<u8>, u32> = HashMap::with_capacity(vocab_entries.len());
+        let mut special_tokens: Vec<(String, u32)> = Vec::with_capacity(added_specials.len());
+        let mut special_ids: std::collections::HashSet<u32> = std::collections::HashSet::with_capacity(added_specials.len());
+
+        for (content, tid) in added_specials {
+            special_ids.insert(tid);
+            if (tid as usize) < id_to_bytes.len() {
+                id_to_bytes[tid as usize] = content.as_bytes().to_vec();
+            }
+            special_tokens.push((content, tid));
+        }
+
+        for (tok, tid) in vocab_entries {
+            if special_ids.contains(&tid) {
+                continue;
+            }
+            let raw = gpt2_str_to_bytes(&tok, &byte_dec);
+            if (tid as usize) < id_to_bytes.len() {
+                id_to_bytes[tid as usize] = raw.clone();
+            }
+            normal_tokens.entry(raw).or_insert(tid);
+        }
+
+        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
+
+        let mut merge_ranks = HashMap::with_capacity(merges_raw.len());
+        for (rank, line) in merges_raw.into_iter().enumerate() {
+            if let Some((a, b)) = line.split_once(' ') {
+                let ab = gpt2_str_to_bytes(a, &byte_dec);
+                let bb = gpt2_str_to_bytes(b, &byte_dec);
+                merge_ranks.insert((ab, bb), rank as u32);
+            }
+        }
+
+        // Resolve eos / bos / pad token IDs from tokenizer_config.json (fallback to <|im_end|> / <|endoftext|>)
+        let lookup_tok_str = |s: &str| -> Option<u32> {
+            if let Some((_, id)) = special_tokens.iter().find(|(t, _)| t == s) {
+                return Some(*id);
+            }
+            normal_tokens.get(s.as_bytes()).copied()
+        };
+        let extract_cfg_tok = |root: &crate::json::Json, key: &str| -> Option<String> {
+            let v = root.get_opt(key)?;
+            if let Ok(s) = v.as_str() {
+                return Some(s.to_string());
+            }
+            v.get_opt("content").and_then(|c| c.as_str().ok()).map(|s| s.to_string())
+        };
+
+        let mut eos_id = lookup_tok_str("<|im_end|>").unwrap_or(248046);
+        let mut bos_id: Option<u32> = None;
+        let mut pad_id: Option<u32> = lookup_tok_str("<|endoftext|>");
+
+        if tok_cfg_path.is_file() {
+            if let Ok(ct) = std::fs::read_to_string(&tok_cfg_path) {
+                if let Ok(cj) = crate::json::parse(&ct) {
+                    if let Some(s) = extract_cfg_tok(&cj, "eos_token") {
+                        if let Some(id) = lookup_tok_str(&s) {
+                            eos_id = id;
+                        }
+                    }
+                    if let Some(s) = extract_cfg_tok(&cj, "bos_token") {
+                        if let Some(id) = lookup_tok_str(&s) {
+                            bos_id = Some(id);
+                        }
+                    }
+                    if let Some(s) = extract_cfg_tok(&cj, "pad_token") {
+                        if let Some(id) = lookup_tok_str(&s) {
+                            pad_id = Some(id);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            normal_tokens,
+            merge_ranks,
+            special_tokens,
+            id_to_bytes,
+            eos_id,
+            bos_id,
+            pad_id,
+            vocab_size,
+        })
+    }
+
     pub fn special_id(&self, tok: &str) -> Option<u32> {
         self.special_tokens
             .iter()
@@ -666,5 +920,46 @@ impl StreamUtf8Decoder {
         let s = String::from_utf8_lossy(&self.pending).into_owned();
         self.pending.clear();
         s
+    }
+}
+
+
+#[cfg(test)]
+mod hf_dir_tests {
+    use super::*;
+
+    #[test]
+    fn test_tokenizer_from_hf_dir_matches_gguf_exact() {
+        let hf_dir = Path::new("/home/user/models/qwen4-35b-exl3-3.65bpw");
+        let gguf_p = Path::new("/home/user/models/qwen4-35b/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf");
+        if !hf_dir.join("vocab.json").is_file() || !gguf_p.is_file() {
+            return;
+        }
+        let t0 = std::time::Instant::now();
+        let tok_hf = Qwen4Tokenizer::from_hf_dir(hf_dir).unwrap();
+        let hf_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let tok_gguf = Qwen4Tokenizer::from_gguf(gguf_p).unwrap();
+
+        assert_eq!(tok_hf.eos_id, tok_gguf.eos_id, "eos_id mismatch");
+        assert_eq!(tok_hf.special_id("<|im_start|>"), tok_gguf.special_id("<|im_start|>"));
+        assert_eq!(tok_hf.special_id("<|im_end|>"), tok_gguf.special_id("<|im_end|>"));
+        assert_eq!(tok_hf.special_id("<|endoftext|>"), tok_gguf.special_id("<|endoftext|>"));
+
+        let samples = [
+            "Hello, world! This is Qwen4-35B-A3B EXL3.",
+            "<|im_start|>system\nYou are a helpful coding assistant.<|im_end|>\n<|im_start|>user\nWrite a fast Rust quicksort:<|im_end|>\n<|im_start|>assistant\n<think>\nLet's implement in-place quicksort in Rust.\n</think>\n```rust\nfn qsort(a: &mut [i32]) {\n    if a.len() <= 1 { return; }\n}\n```<|im_end|>",
+            "def fib(n: int) -> int:\n    return n if n < 2 else fib(n-1) + fib(n-2)\n# 1234567890 -> 3.14159265",
+            "日本語テスト & emojis 🚀🔥 — don't, won't, isn't, they're, we've!",
+        ];
+        for s in samples {
+            let ids_hf = tok_hf.encode(s).unwrap();
+            let ids_gg = tok_gguf.encode(s).unwrap();
+            assert_eq!(ids_hf, ids_gg, "token ID mismatch on sample: {:?}", s);
+            assert_eq!(tok_hf.decode(&ids_hf), s, "roundtrip decode mismatch on sample: {:?}", s);
+        }
+        eprintln!(
+            "[tokenizer hf_dir PASS] loaded vocab={} merges={} specials={} in {:.1} ms — 100% IDENTICAL to GGUF on {} coding/chat/unicode prompts!",
+            tok_hf.vocab_size, tok_hf.merge_ranks.len(), tok_hf.special_tokens.len(), hf_ms, samples.len()
+        );
     }
 }

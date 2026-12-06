@@ -681,6 +681,31 @@ impl Exl3TokenEmbedTable {
         self.decode_token_into(token_id, &mut out)?;
         Ok(out)
     }
+
+    /// Decode a batch of token IDs directly into packed little-endian IEEE-754 F16 bytes
+    /// (`tokens.len() * hidden_size * 2`). Negative token IDs write zeroed embeddings.
+    pub fn decode_tokens_f16(&self, tokens: &[i32], out_f16_bytes: &mut [u8]) -> Result<(), String> {
+        let row_f16_bytes = self.hidden_size * 2;
+        let need = tokens.len() * row_f16_bytes;
+        if out_f16_bytes.len() < need {
+            return Err(format!("out_f16_bytes {} < need {}", out_f16_bytes.len(), need));
+        }
+        let mut tmp = vec![0.0f32; self.hidden_size];
+        for (ti, &tok) in tokens.iter().enumerate() {
+            let dst = &mut out_f16_bytes[ti * row_f16_bytes..(ti + 1) * row_f16_bytes];
+            if tok < 0 {
+                dst.fill(0);
+                continue;
+            }
+            self.decode_token_into(tok as usize, &mut tmp)?;
+            for (i, &v) in tmp.iter().enumerate() {
+                let b = f32_to_f16_rn(v).to_le_bytes();
+                dst[i * 2] = b[0];
+                dst[i * 2 + 1] = b[1];
+            }
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1157,6 +1182,672 @@ impl Exl3NgramCache {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Parallel 16-Worker LBA-Sorted EXL3 `.safetensors` Dense & Coalesced MoE Loader
+// ---------------------------------------------------------------------------
+
+const EXL3_STAGE_CHUNK: usize = 4 * 1024 * 1024; // 4 MiB ReBAR WC staging chunk
+const EXL3_FADV_SEQUENTIAL: i32 = 2;
+const EXL3_FADV_DONTNEED: i32 = 4;
+
+unsafe extern "C" {
+    fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+}
+
+#[inline]
+fn exl3_fadvise_seq(f: &File) {
+    use std::os::unix::io::AsRawFd;
+    unsafe {
+        let _ = posix_fadvise(f.as_raw_fd(), 0, 0, EXL3_FADV_SEQUENTIAL);
+    }
+}
+
+#[inline]
+fn exl3_fadvise_dontneed(f: &File, off: u64, len: usize) {
+    use std::os::unix::io::AsRawFd;
+    unsafe {
+        let _ = posix_fadvise(f.as_raw_fd(), off as i64, len as i64, EXL3_FADV_DONTNEED);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Exl3SendPtr(usize);
+impl Exl3SendPtr {
+    #[inline]
+    fn from_ptr(p: *mut u8) -> Self { Self(p as usize) }
+    #[inline]
+    fn as_ptr(self) -> *mut u8 { self.0 as *mut u8 }
+}
+
+/// Apply on-load `safetensors_binding` transform (`"none"`, `"f16_to_q8_0"`, `"bf16_to_f16"`,
+/// `"bf16_to_f32"`, `"f16_to_f32"`) and zero-pad tail up to `dst_size` (if `dst_size > 0`).
+pub fn transform_safetensor_bytes(
+    raw: &[u8],
+    transform: &str,
+    dst_size: usize,
+) -> Result<Vec<u8>, String> {
+    let mut out = match transform {
+        "" | "none" | "concat_f16" => raw.to_vec(),
+        "f16_to_q8_0" => {
+            if raw.len() % 64 != 0 {
+                return Err(format!(
+                    "f16_to_q8_0 requires raw bytes divisible by 64 (32 F16 elems), got {}",
+                    raw.len()
+                ));
+            }
+            pack_f16_to_q8_0(raw, 1, raw.len() / 2)?
+        }
+        "bf16_to_f16" => {
+            if raw.len() % 2 != 0 {
+                return Err(format!("bf16_to_f16 requires even bytes, got {}", raw.len()));
+            }
+            let n = raw.len() / 2;
+            let mut o = vec![0u8; n * 2];
+            for i in 0..n {
+                let bf = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
+                let f = f32::from_bits((bf as u32) << 16);
+                let h = f32_to_f16_rn(f).to_le_bytes();
+                o[i * 2] = h[0];
+                o[i * 2 + 1] = h[1];
+            }
+            o
+        }
+        "bf16_to_f32" => {
+            if raw.len() % 2 != 0 {
+                return Err(format!("bf16_to_f32 requires even bytes, got {}", raw.len()));
+            }
+            let n = raw.len() / 2;
+            let mut o = vec![0u8; n * 4];
+            for i in 0..n {
+                let bf = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
+                let b = ((bf as u32) << 16).to_le_bytes();
+                o[i * 4..i * 4 + 4].copy_from_slice(&b);
+            }
+            o
+        }
+        "bf16_to_f32_add1" => {
+            if raw.len() % 2 != 0 {
+                return Err(format!("bf16_to_f32_add1 requires even bytes, got {}", raw.len()));
+            }
+            let n = raw.len() / 2;
+            let mut o = vec![0u8; n * 4];
+            for i in 0..n {
+                let bf = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
+                let v = f32::from_bits((bf as u32) << 16) + 1.0f32;
+                o[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            o
+        }
+        "neg_exp_bf16_to_f32" => {
+            if raw.len() % 2 != 0 {
+                return Err(format!("neg_exp_bf16_to_f32 requires even bytes, got {}", raw.len()));
+            }
+            let n = raw.len() / 2;
+            let mut o = vec![0u8; n * 4];
+            for i in 0..n {
+                let bf = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
+                let v = -f32::from_bits((bf as u32) << 16).exp();
+                o[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            o
+        }
+        "f16_to_f32" => {
+            if raw.len() % 2 != 0 {
+                return Err(format!("f16_to_f32 requires even bytes, got {}", raw.len()));
+            }
+            let n = raw.len() / 2;
+            let mut o = vec![0u8; n * 4];
+            for i in 0..n {
+                let h = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
+                let b = f16_to_f32_exact(h).to_le_bytes();
+                o[i * 4..i * 4 + 4].copy_from_slice(&b);
+            }
+            o
+        }
+        "f16_to_f32_add1" => {
+            if raw.len() % 2 != 0 {
+                return Err(format!("f16_to_f32_add1 requires even bytes, got {}", raw.len()));
+            }
+            let n = raw.len() / 2;
+            let mut o = vec![0u8; n * 4];
+            for i in 0..n {
+                let h = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
+                let v = f16_to_f32_exact(h) + 1.0f32;
+                o[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            o
+        }
+        other => return Err(format!("unsupported safetensors_binding transform '{}'", other)),
+    };
+    if dst_size > 0 {
+        if out.len() > dst_size {
+            return Err(format!(
+                "transformed safetensors payload {}B exceeds target buffer {}B (transform='{}')",
+                out.len(),
+                dst_size,
+                transform
+            ));
+        }
+        if out.len() < dst_size {
+            out.resize(dst_size, 0u8);
+        }
+    }
+    Ok(out)
+}
+
+/// One dense `safetensors_binding` load job (supports single tensor, multi-tensor concat,
+/// on-load `F16 -> Q8_0` / `BF16 -> F16/F32` / `F16 -> F32` transform, and tail zero-padding).
+pub struct DenseExl3Job {
+    pub tensors: Vec<String>,
+    pub byte_offset: u64,
+    pub nbytes: usize,
+    pub transform: String,
+    pub dst_ptr: *mut u8,
+    pub dst_size: usize,
+    pub is_vram_rebar: bool,
+}
+
+/// One MoE expert assignment for the coalesced 1-`pread`-per-expert `[trellis | suh | svh]` loader.
+pub struct MoeExpertLoadJob {
+    pub layer: usize,
+    pub eid: usize,
+    /// Per-projection destination: `(dst_ptr, expected_slot_bytes, is_vram_rebar)`.
+    pub proj_dsts: Vec<(*mut u8, usize, bool)>,
+}
+
+/// Parallel multi-threaded POSIX `pread` loader for multi-shard EXL3 `.safetensors` models.
+pub struct ParallelExl3Loader {
+    files: HashMap<PathBuf, Arc<File>>,
+    pub workers: usize,
+}
+
+impl ParallelExl3Loader {
+    pub fn new(store: &SafetensorsStore, workers: usize) -> Result<Self, String> {
+        let mut files = HashMap::with_capacity(store.shards.len());
+        for sp in &store.shards {
+            let f = File::open(sp).map_err(|e| format!("open EXL3 shard {:?}: {}", sp, e))?;
+            exl3_fadvise_seq(&f);
+            files.insert(sp.clone(), Arc::new(f));
+        }
+        Ok(Self {
+            files,
+            workers: workers.max(1),
+        })
+    }
+
+    fn get_file(&self, path: &Path) -> Result<&Arc<File>, String> {
+        self.files
+            .get(path)
+            .ok_or_else(|| format!("EXL3 shard {:?} not opened", path))
+    }
+
+    /// LBA-sorted parallel 16-worker dense `safetensors_binding` loader (with fused CPU transforms
+    /// such as `hc_dense` `F16 -> Q8_0` packing + tail zero-padding).
+    ///
+    /// # Safety
+    /// Every job's `dst_ptr` must be valid & writable for `dst_size` bytes and disjoint across jobs.
+    pub unsafe fn load_dense_jobs(
+        &self,
+        store: &SafetensorsStore,
+        jobs: &[DenseExl3Job],
+    ) -> Result<usize, String> {
+        use std::sync::atomic::{fence, AtomicUsize, Ordering};
+
+        if jobs.is_empty() {
+            return Ok(0);
+        }
+
+        struct ResolvedSlice {
+            shard: PathBuf,
+            abs_off: u64,
+            nbytes: usize,
+        }
+        struct ResolvedDense {
+            slices: Vec<ResolvedSlice>,
+            transform: String,
+            dst: Exl3SendPtr,
+            dst_size: usize,
+            is_vram_rebar: bool,
+            sort_shard: PathBuf,
+            sort_off: u64,
+            total_src_bytes: usize,
+        }
+
+        let mut resolved = Vec::with_capacity(jobs.len());
+        let mut total_bytes = 0usize;
+
+        for j in jobs {
+            if j.tensors.is_empty() {
+                return Err("safetensors_binding has empty tensors list".to_string());
+            }
+            let mut slices = Vec::with_capacity(j.tensors.len());
+            let mut sum_src = 0usize;
+            let is_raw_single = (j.transform.is_empty() || j.transform == "none") && j.tensors.len() == 1;
+            for (ti, tname) in j.tensors.iter().enumerate() {
+                let info = store
+                    .tensors
+                    .get(tname)
+                    .ok_or_else(|| format!("EXL3 safetensors missing bound tensor '{}'", tname))?;
+                let (off_in_t, take) = if is_raw_single {
+                    let o = j.byte_offset as usize;
+                    if o > info.nbytes {
+                        return Err(format!(
+                            "safetensors_binding offset {} > tensor '{}' size {}",
+                            o, tname, info.nbytes
+                        ));
+                    }
+                    let max_rem = info.nbytes - o;
+                    let n = if j.nbytes == 0 { max_rem } else { j.nbytes.min(max_rem) };
+                    (o, n)
+                } else {
+                    if ti == 0 && j.byte_offset != 0 {
+                        return Err(format!(
+                            "non-zero byte_offset {} unsupported with transformed/multi-tensor binding {:?}",
+                            j.byte_offset, j.tensors
+                        ));
+                    }
+                    // For transformed/concat bindings (e.g. f16_to_q8_0, bf16_to_f32_add1), `j.nbytes`
+                    // is the destination tensor byte count, so always read the full source tensor(s).
+                    (0, info.nbytes)
+                };
+                slices.push(ResolvedSlice {
+                    shard: info.shard_path.clone(),
+                    abs_off: info.abs_offset + off_in_t as u64,
+                    nbytes: take,
+                });
+                sum_src += take;
+            }
+            let sort_shard = slices[0].shard.clone();
+            let sort_off = slices[0].abs_off;
+            total_bytes += sum_src;
+            resolved.push(ResolvedDense {
+                slices,
+                transform: j.transform.clone(),
+                dst: Exl3SendPtr::from_ptr(j.dst_ptr),
+                dst_size: j.dst_size,
+                is_vram_rebar: j.is_vram_rebar,
+                sort_shard,
+                sort_off,
+                total_src_bytes: sum_src,
+            });
+        }
+
+        // Strictly ascending NVMe LBA order across shards!
+        resolved.sort_unstable_by(|a, b| {
+            a.sort_shard
+                .cmp(&b.sort_shard)
+                .then_with(|| a.sort_off.cmp(&b.sort_off))
+        });
+
+        let next = AtomicUsize::new(0);
+        let n_workers = self.workers.min(resolved.len()).max(1);
+        let mut results: Vec<Result<(), String>> = Vec::new();
+
+        thread::scope(|sc| {
+            let mut handles = Vec::with_capacity(n_workers);
+            for _ in 0..n_workers {
+                let nc = &next;
+                let res_ref = &resolved;
+                handles.push(sc.spawn(move || -> Result<(), String> {
+                    let mut stage = vec![0u8; EXL3_STAGE_CHUNK];
+                    let mut raw_buf: Vec<u8> = Vec::new();
+                    loop {
+                        let wi = nc.fetch_add(1, Ordering::Relaxed);
+                        if wi >= res_ref.len() {
+                            break;
+                        }
+                        let item = &res_ref[wi];
+                        let is_raw = item.transform.is_empty() || item.transform == "none";
+                        if is_raw && item.slices.len() == 1 {
+                            let sl = &item.slices[0];
+                            let f = self.get_file(&sl.shard)?;
+                            let copy_len = sl.nbytes.min(item.dst_size);
+                            if item.is_vram_rebar {
+                                let mut done = 0usize;
+                                while done < copy_len {
+                                    let chunk = (copy_len - done).min(stage.len());
+                                    f.read_exact_at(&mut stage[..chunk], sl.abs_off + done as u64)
+                                        .map_err(|e| {
+                                            format!("EXL3 dense pread {:?}@{}: {}", sl.shard, sl.abs_off + done as u64, e)
+                                        })?;
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            stage.as_ptr(),
+                                            item.dst.as_ptr().add(done),
+                                            chunk,
+                                        );
+                                    }
+                                    done += chunk;
+                                }
+                            } else {
+                                let dst_slice = unsafe {
+                                    std::slice::from_raw_parts_mut(item.dst.as_ptr(), copy_len)
+                                };
+                                f.read_exact_at(dst_slice, sl.abs_off).map_err(|e| {
+                                    format!("EXL3 dense pread {:?}@{}: {}", sl.shard, sl.abs_off, e)
+                                })?;
+                            }
+                            if copy_len < item.dst_size {
+                                unsafe {
+                                    std::ptr::write_bytes(
+                                        item.dst.as_ptr().add(copy_len),
+                                        0u8,
+                                        item.dst_size - copy_len,
+                                    );
+                                }
+                            }
+                            if copy_len >= 1024 * 1024 {
+                                exl3_fadvise_dontneed(f, sl.abs_off, copy_len);
+                            }
+                        } else {
+                            // Concat + transform (e.g. hc_down + block_inject F16 -> Q8_0!)
+                            raw_buf.clear();
+                            raw_buf.resize(item.total_src_bytes, 0u8);
+                            let mut cur = 0usize;
+                            for sl in &item.slices {
+                                let f = self.get_file(&sl.shard)?;
+                                f.read_exact_at(&mut raw_buf[cur..cur + sl.nbytes], sl.abs_off)
+                                    .map_err(|e| {
+                                        format!("EXL3 dense pread {:?}@{}: {}", sl.shard, sl.abs_off, e)
+                                    })?;
+                                if sl.nbytes >= 1024 * 1024 {
+                                    exl3_fadvise_dontneed(f, sl.abs_off, sl.nbytes);
+                                }
+                                cur += sl.nbytes;
+                            }
+                            let payload = transform_safetensor_bytes(&raw_buf, &item.transform, item.dst_size)?;
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    payload.as_ptr(),
+                                    item.dst.as_ptr(),
+                                    payload.len(),
+                                );
+                            }
+                        }
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                results.push(
+                    h.join()
+                        .unwrap_or_else(|_| Err("EXL3 dense loader worker panicked".to_string())),
+                );
+            }
+        });
+        for r in results {
+            r?;
+        }
+        fence(Ordering::Release);
+        Ok(total_bytes)
+    }
+
+    /// Coalesced 1-`pread`-per-expert parallel MoE loader packing the locked
+    /// `[trellis | suh | svh]` 1024B-aligned slot ABI (`rdna3_exl3_kernels.py`) into VRAM + RAM!
+    ///
+    /// On `turboderp/Qwen4-35B-A3B-exl3`, all 12 tensors of each expert are strictly contiguous
+    /// (`1,391,628 B`), so this issues only `10,240` LBA-sorted `pread` syscalls total (instead of
+    /// `122,880` tiny reads!) while scattering `[trellis | suh | svh]` into the 3 proj banks.
+    ///
+    /// # Safety
+    /// Every destination pointer must be valid, writable for `expected_slot_bytes`, and disjoint.
+    pub unsafe fn load_moe_experts_packed_proj(
+        &self,
+        store: &SafetensorsStore,
+        tensor_prefix_tmpl: &str,
+        proj_names: &[String],
+        jobs: &[MoeExpertLoadJob],
+    ) -> Result<usize, String> {
+        use std::sync::atomic::{fence, AtomicUsize, Ordering};
+
+        if jobs.is_empty() || proj_names.is_empty() {
+            return Ok(0);
+        }
+
+        #[derive(Clone)]
+        struct ProjPart {
+            shard: PathBuf,
+            abs_off: u64,
+            nbytes: usize,
+        }
+        struct ResolvedProj {
+            trellis: ProjPart,
+            suh: ProjPart,
+            svh: ProjPart,
+            dst: Exl3SendPtr,
+            slot_bytes: usize,
+            is_vram_rebar: bool,
+        }
+        struct ResolvedExpert {
+            projs: Vec<ResolvedProj>,
+            coalesce_shard: Option<PathBuf>,
+            min_off: u64,
+            span_bytes: usize,
+            sort_shard: PathBuf,
+        }
+
+        let norm_proj = |name: &str| -> String {
+            if name.ends_with("_proj") {
+                name.to_string()
+            } else {
+                format!("{}_proj", name)
+            }
+        };
+
+        let mut resolved = Vec::with_capacity(jobs.len());
+        let mut total_packed_bytes = 0usize;
+
+        for j in jobs {
+            if j.proj_dsts.len() != proj_names.len() {
+                return Err(format!(
+                    "MoE expert job ({}, {}) has {} dsts != {} projs",
+                    j.layer,
+                    j.eid,
+                    j.proj_dsts.len(),
+                    proj_names.len()
+                ));
+            }
+            let prefix = tensor_prefix_tmpl
+                .replace("{L}", &j.layer.to_string())
+                .replace("{E}", &j.eid.to_string());
+
+            let mut rprojs = Vec::with_capacity(proj_names.len());
+            let mut min_off = u64::MAX;
+            let mut max_end = 0u64;
+            let mut common_shard: Option<PathBuf> = None;
+            let mut same_shard = true;
+
+            for (pi, pname) in proj_names.iter().enumerate() {
+                let np = norm_proj(pname);
+                let mut lookup = |part: &str| -> Result<ProjPart, String> {
+                    let key = format!("{}.{}.{}", prefix, np, part);
+                    let info = store
+                        .tensors
+                        .get(&key)
+                        .ok_or_else(|| format!("EXL3 MoE missing tensor '{}'", key))?;
+                    if let Some(ref cs) = common_shard {
+                        if cs != &info.shard_path {
+                            same_shard = false;
+                        }
+                    } else {
+                        common_shard = Some(info.shard_path.clone());
+                    }
+                    min_off = min_off.min(info.abs_offset);
+                    max_end = max_end.max(info.abs_offset + info.nbytes as u64);
+                    Ok(ProjPart {
+                        shard: info.shard_path.clone(),
+                        abs_off: info.abs_offset,
+                        nbytes: info.nbytes,
+                    })
+                };
+                let trellis = lookup("trellis")?;
+                let suh = lookup("suh")?;
+                let svh = lookup("svh")?;
+                let need = trellis.nbytes + suh.nbytes + svh.nbytes;
+                let (dst_ptr, slot_bytes, is_vram) = j.proj_dsts[pi];
+                if need > slot_bytes {
+                    return Err(format!(
+                        "EXL3 MoE L{} E{} {}: packed [trellis|suh|svh] {}B > slot_bytes {}B",
+                        j.layer, j.eid, np, need, slot_bytes
+                    ));
+                }
+                total_packed_bytes += need;
+                rprojs.push(ResolvedProj {
+                    trellis,
+                    suh,
+                    svh,
+                    dst: Exl3SendPtr::from_ptr(dst_ptr),
+                    slot_bytes,
+                    is_vram_rebar: is_vram,
+                });
+            }
+
+            let span = (max_end - min_off) as usize;
+            let coalesce_shard = if same_shard && span <= EXL3_STAGE_CHUNK {
+                common_shard.clone()
+            } else {
+                None
+            };
+            let sort_shard = common_shard.unwrap_or_default();
+            resolved.push(ResolvedExpert {
+                projs: rprojs,
+                coalesce_shard,
+                min_off,
+                span_bytes: span,
+                sort_shard,
+            });
+        }
+
+        // Sort strictly by ascending (shard, min_off) for sequential NVMe LBA reads!
+        resolved.sort_unstable_by(|a, b| {
+            a.sort_shard
+                .cmp(&b.sort_shard)
+                .then_with(|| a.min_off.cmp(&b.min_off))
+        });
+
+        let max_span = resolved
+            .iter()
+            .filter(|e| e.coalesce_shard.is_some())
+            .map(|e| e.span_bytes)
+            .max()
+            .unwrap_or(0);
+
+        let next = AtomicUsize::new(0);
+        let n_workers = self.workers.min(resolved.len()).max(1);
+        let mut results: Vec<Result<(), String>> = Vec::new();
+
+        thread::scope(|sc| {
+            let mut handles = Vec::with_capacity(n_workers);
+            for _ in 0..n_workers {
+                let nc = &next;
+                let res_ref = &resolved;
+                handles.push(sc.spawn(move || -> Result<(), String> {
+                    let mut scratch = vec![0u8; max_span.max(512 * 1024)];
+                    loop {
+                        let wi = nc.fetch_add(1, Ordering::Relaxed);
+                        if wi >= res_ref.len() {
+                            break;
+                        }
+                        let exp = &res_ref[wi];
+                        if let Some(ref cshard) = exp.coalesce_shard {
+                            // 1 single contiguous pread for the entire expert (~1.39 MB)!
+                            let f = self.get_file(cshard)?;
+                            if scratch.len() < exp.span_bytes {
+                                scratch.resize(exp.span_bytes, 0u8);
+                            }
+                            f.read_exact_at(&mut scratch[..exp.span_bytes], exp.min_off)
+                                .map_err(|e| {
+                                    format!("EXL3 MoE coalesced pread {:?}@{}: {}", cshard, exp.min_off, e)
+                                })?;
+                            for rp in &exp.projs {
+                                let t_off = (rp.trellis.abs_off - exp.min_off) as usize;
+                                let u_off = (rp.suh.abs_off - exp.min_off) as usize;
+                                let v_off = (rp.svh.abs_off - exp.min_off) as usize;
+                                let dst = rp.dst.as_ptr();
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        scratch.as_ptr().add(t_off),
+                                        dst,
+                                        rp.trellis.nbytes,
+                                    );
+                                    std::ptr::copy_nonoverlapping(
+                                        scratch.as_ptr().add(u_off),
+                                        dst.add(rp.trellis.nbytes),
+                                        rp.suh.nbytes,
+                                    );
+                                    std::ptr::copy_nonoverlapping(
+                                        scratch.as_ptr().add(v_off),
+                                        dst.add(rp.trellis.nbytes + rp.suh.nbytes),
+                                        rp.svh.nbytes,
+                                    );
+                                    let written = rp.trellis.nbytes + rp.suh.nbytes + rp.svh.nbytes;
+                                    if written < rp.slot_bytes {
+                                        std::ptr::write_bytes(dst.add(written), 0u8, rp.slot_bytes - written);
+                                    }
+                                }
+                            }
+                            // Drop Linux page cache periodically to avoid 16 GiB RAM kswapd pressure!
+                            if (wi & 31) == 31 {
+                                exl3_fadvise_dontneed(f, 0, (exp.min_off + exp.span_bytes as u64) as usize);
+                            }
+                        } else {
+                            // Fallback: non-contiguous or cross-shard expert
+                            for rp in &exp.projs {
+                                let parts = [&rp.trellis, &rp.suh, &rp.svh];
+                                let mut dst_off = 0usize;
+                                for part in parts {
+                                    let f = self.get_file(&part.shard)?;
+                                    if rp.is_vram_rebar {
+                                        if scratch.len() < part.nbytes {
+                                            scratch.resize(part.nbytes, 0u8);
+                                        }
+                                        f.read_exact_at(&mut scratch[..part.nbytes], part.abs_off)
+                                            .map_err(|e| {
+                                                format!("EXL3 MoE pread {:?}@{}: {}", part.shard, part.abs_off, e)
+                                            })?;
+                                        unsafe {
+                                            std::ptr::copy_nonoverlapping(
+                                                scratch.as_ptr(),
+                                                rp.dst.as_ptr().add(dst_off),
+                                                part.nbytes,
+                                            );
+                                        }
+                                    } else {
+                                        let dst_sl = unsafe {
+                                            std::slice::from_raw_parts_mut(rp.dst.as_ptr().add(dst_off), part.nbytes)
+                                        };
+                                        f.read_exact_at(dst_sl, part.abs_off).map_err(|e| {
+                                            format!("EXL3 MoE pread {:?}@{}: {}", part.shard, part.abs_off, e)
+                                        })?;
+                                    }
+                                    dst_off += part.nbytes;
+                                }
+                                if dst_off < rp.slot_bytes {
+                                    unsafe {
+                                        std::ptr::write_bytes(rp.dst.as_ptr().add(dst_off), 0u8, rp.slot_bytes - dst_off);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                results.push(
+                    h.join()
+                        .unwrap_or_else(|_| Err("EXL3 MoE loader worker panicked".to_string())),
+                );
+            }
+        });
+        for r in results {
+            r?;
+        }
+        fence(Ordering::Release);
+        Ok(total_packed_bytes)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1477,6 +2168,396 @@ q8_ref = ex.pack_hc_down_inject_q8_0(down_b, inj_b, in_features=64, low_rank=256
             "[exl3 xref PASS] embed_max_diff={:.2e} | ngram_ple_max_diff={:.2e} | hc_q8_0=BYTE_IDENTICAL ({} B)",
             emb_max_diff, ple_max_diff, q8_rs.len()
         );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+
+    #[test]
+    fn test_exl3_safetensors_binding_and_parallel_dense_loader() {
+        let tmp = std::env::temp_dir().join(format!("qwen4_exl3_dense_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Build deterministic F16 hc_down [256, 64] + block_inject [4, 64], BF16 norm [32], raw trellis [128]
+        let mut down_f16 = Vec::with_capacity(256 * 64 * 2);
+        for i in 0..(256 * 64) {
+            let v = ((i % 97) as f32 - 48.0) * 0.03125;
+            down_f16.extend_from_slice(&f32_to_f16_rn(v).to_le_bytes());
+        }
+        let mut inj_f16 = Vec::with_capacity(4 * 64 * 2);
+        for i in 0..(4 * 64) {
+            let v = ((i % 41) as f32 - 20.0) * 0.0625;
+            inj_f16.extend_from_slice(&f32_to_f16_rn(v).to_le_bytes());
+        }
+        let mut norm_bf16 = Vec::with_capacity(32 * 2);
+        for i in 0..32 {
+            let f = 0.5 + (i as f32) * 0.125;
+            let bf = (f.to_bits() >> 16) as u16;
+            norm_bf16.extend_from_slice(&bf.to_le_bytes());
+        }
+        let raw_trellis: Vec<u8> = (0u8..128u8).collect();
+
+        write_test_safetensors(
+            &tmp.join("model-00001-of-00001.safetensors"),
+            &[
+                ("hc.down", "F16", &[256, 64], &down_f16),
+                ("hc.inj", "F16", &[4, 64], &inj_f16),
+                ("norm.w", "BF16", &[32], &norm_bf16),
+                ("qkv.trellis", "I16", &[64], &raw_trellis),
+            ],
+        );
+
+        // Verify manifest.json parsing for safetensors_binding (single tensor + multi-tensor concat + transform)
+        let mpath = tmp.join("manifest.json");
+        let mjson = r#"{
+            "name": "test_exl3_graph",
+            "devices": ["AMD:0"],
+            "num_signal_slots": 0,
+            "var_defaults": {},
+            "input_buf_ids": [],
+            "output_buf_ids": [],
+            "buffers": [
+                {
+                    "id": 0, "kind": "weight", "slot": -1, "device": "AMD:0",
+                    "size_bytes": 18496, "numel": 18496, "dtype": "uint8",
+                    "host": false, "uncached": false, "cpu_access": true, "role": "weight",
+                    "safetensors_binding": {
+                        "tensors": ["hc.down", "hc.inj"],
+                        "nbytes": 33280,
+                        "transform": "f16_to_q8_0"
+                    }
+                },
+                {
+                    "id": 1, "kind": "weight", "slot": -1, "device": "AMD:0",
+                    "size_bytes": 64, "numel": 32, "dtype": "half",
+                    "host": false, "uncached": false, "cpu_access": true, "role": "weight",
+                    "safetensors_binding": {
+                        "tensor": "norm.w",
+                        "transform": "bf16_to_f16"
+                    }
+                },
+                {
+                    "id": 2, "kind": "weight", "slot": -1, "device": "AMD:0",
+                    "size_bytes": 256, "numel": 128, "dtype": "uint8",
+                    "host": false, "uncached": false, "cpu_access": true, "role": "weight",
+                    "safetensors_binding": {
+                        "tensor": "qkv.trellis",
+                        "nbytes": 128
+                    }
+                }
+            ],
+            "kernels": [],
+            "ops": [],
+            "completion_signals": []
+        }"#;
+        fs::write(&mpath, mjson).unwrap();
+        let mf = crate::manifest::Manifest::load(&mpath).unwrap();
+        assert_eq!(mf.buffers.len(), 3);
+        let sb0 = mf.buffers[0].safetensors_binding.as_ref().unwrap();
+        assert_eq!(sb0.tensors, vec!["hc.down", "hc.inj"]);
+        assert_eq!(sb0.transform, "f16_to_q8_0");
+        let sb1 = mf.buffers[1].safetensors_binding.as_ref().unwrap();
+        assert_eq!(sb1.tensors, vec!["norm.w"]);
+        assert_eq!(sb1.transform, "bf16_to_f16");
+        let sb2 = mf.buffers[2].safetensors_binding.as_ref().unwrap();
+        assert_eq!(sb2.transform, "none");
+
+        // Execute ParallelExl3Loader::load_dense_jobs and verify byte-exact results + zero-padded tail!
+        let store = SafetensorsStore::open_dir(&tmp).unwrap();
+        let loader = ParallelExl3Loader::new(&store, 4).unwrap();
+        let mut dst_q8 = vec![0xAAu8; 272 * 2 * 34]; // 272 rows × (64/32)*34 = 18496 B
+        let mut dst_norm_f16 = vec![0xBBu8; 64];
+        let mut dst_norm_f32 = vec![0xCCu8; 128];
+        let mut dst_raw_pad = vec![0xDDu8; 256];
+
+        let jobs = vec![
+            DenseExl3Job {
+                tensors: sb0.tensors.clone(),
+                byte_offset: 0,
+                nbytes: sb0.nbytes,
+                transform: sb0.transform.clone(),
+                dst_ptr: dst_q8.as_mut_ptr(),
+                dst_size: dst_q8.len(),
+                is_vram_rebar: true,
+            },
+            DenseExl3Job {
+                tensors: sb1.tensors.clone(),
+                byte_offset: 0,
+                nbytes: 0,
+                transform: "bf16_to_f16".to_string(),
+                dst_ptr: dst_norm_f16.as_mut_ptr(),
+                dst_size: dst_norm_f16.len(),
+                is_vram_rebar: false,
+            },
+            DenseExl3Job {
+                tensors: sb1.tensors.clone(),
+                byte_offset: 0,
+                nbytes: 0,
+                transform: "bf16_to_f32".to_string(),
+                dst_ptr: dst_norm_f32.as_mut_ptr(),
+                dst_size: dst_norm_f32.len(),
+                is_vram_rebar: false,
+            },
+            DenseExl3Job {
+                tensors: sb2.tensors.clone(),
+                byte_offset: 0,
+                nbytes: 128,
+                transform: "none".to_string(),
+                dst_ptr: dst_raw_pad.as_mut_ptr(),
+                dst_size: dst_raw_pad.len(),
+                is_vram_rebar: true,
+            },
+        ];
+        unsafe { loader.load_dense_jobs(&store, &jobs).unwrap() };
+
+        let expected_q8 = pack_hc_down_inject_q8_0(&down_f16, &inj_f16, 64, 256, 4, 272).unwrap();
+        assert_eq!(dst_q8, expected_q8, "parallel hc_dense Q8_0 pack must be byte-identical");
+        assert_eq!(&dst_raw_pad[..128], &raw_trellis[..]);
+        assert!(dst_raw_pad[128..].iter().all(|&b| b == 0), "tail must be zero-padded");
+        for i in 0..32 {
+            let f_exp = 0.5 + (i as f32) * 0.125;
+            let got_f16 = f16_to_f32_exact(u16::from_le_bytes([dst_norm_f16[i * 2], dst_norm_f16[i * 2 + 1]]));
+            let got_f32 = f32::from_le_bytes(dst_norm_f32[i * 4..i * 4 + 4].try_into().unwrap());
+            assert!((got_f16 - f_exp).abs() < 1e-3);
+            assert!((got_f32 - f_exp).abs() < 1e-6);
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_exl3_coalesced_moe_packed_proj_loader() {
+        let tmp = std::env::temp_dir().join(format!("qwen4_exl3_moe_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Synthetic 2-layer × 4-expert MoE in exact on-disk order:
+        //   down.{suh,svh,mul1,trellis}, gate.{suh,svh,mul1,trellis}, up.{suh,svh,mul1,trellis}
+        // Each proj packed slot = [trellis(256B) | suh(32B) | svh(16B)] = 304B (down: suh 16B, svh 32B -> 304B!)
+        let mut owned_blobs: Vec<(String, String, Vec<usize>, Vec<u8>)> = Vec::new();
+        let mut expected: HashMap<(usize, usize, usize), Vec<u8>> = HashMap::new(); // (L, E, pi) -> [trellis|suh|svh]
+
+        for l in 0..2usize {
+            for e in 0..4usize {
+                for (pi, (pname, suh_b, svh_b)) in [("down_proj", 16usize, 32usize), ("gate_proj", 32, 16), ("up_proj", 32, 16)].iter().enumerate() {
+                    let seed = ((l * 16 + e * 4 + pi) as u8).wrapping_mul(17).wrapping_add(3);
+                    let suh: Vec<u8> = (0..*suh_b).map(|i| seed.wrapping_add(i as u8)).collect();
+                    let svh: Vec<u8> = (0..*svh_b).map(|i| seed.wrapping_add(100 + i as u8)).collect();
+                    let mul1 = (MUL1_CONST as i32).to_le_bytes().to_vec();
+                    let trellis: Vec<u8> = (0..256).map(|i| seed.wrapping_add(200u8.wrapping_add(i as u8))).collect();
+                    let pfx = format!("model.language_model.layers.{}.mlp.experts.{}.{}", l, e, pname);
+                    owned_blobs.push((format!("{}.suh", pfx), "F16".into(), vec![suh_b / 2], suh.clone()));
+                    owned_blobs.push((format!("{}.svh", pfx), "F16".into(), vec![svh_b / 2], svh.clone()));
+                    owned_blobs.push((format!("{}.mul1", pfx), "I32".into(), vec![], mul1));
+                    owned_blobs.push((format!("{}.trellis", pfx), "I16".into(), vec![128], trellis.clone()));
+
+                    // Map proj order to [gate=0, up=1, down=2]
+                    let bank_pi = match *pname {
+                        "gate_proj" => 0,
+                        "up_proj" => 1,
+                        _ => 2,
+                    };
+                    let mut packed = Vec::with_capacity(304);
+                    packed.extend_from_slice(&trellis);
+                    packed.extend_from_slice(&suh);
+                    packed.extend_from_slice(&svh);
+                    expected.insert((l, e, bank_pi), packed);
+                }
+            }
+        }
+        let entries: Vec<(&str, &str, &[usize], &[u8])> = owned_blobs
+            .iter()
+            .map(|(n, dt, sh, b)| (n.as_str(), dt.as_str(), sh.as_slice(), b.as_slice()))
+            .collect();
+        write_test_safetensors(&tmp.join("model-00001-of-00001.safetensors"), &entries);
+
+        let store = SafetensorsStore::open_dir(&tmp).unwrap();
+        let loader = ParallelExl3Loader::new(&store, 4).unwrap();
+        let slot_b = 304usize;
+        // 3 VRAM slots + 5 RAM slots across 3 projs [gate, up, down]
+        let mut vram_banks = vec![vec![0u8; 3 * slot_b]; 3];
+        let mut ram_banks = vec![vec![0u8; 5 * slot_b]; 3];
+        let mut jobs = Vec::new();
+        let mut assign: Vec<(usize, usize, bool, usize)> = Vec::new();
+        let mut vcur = 0usize;
+        let mut rcur = 0usize;
+        for l in 0..2 {
+            for e in 0..4 {
+                let is_vram = vcur < 3;
+                let slot = if is_vram { let s = vcur; vcur += 1; s } else { let s = rcur; rcur += 1; s };
+                assign.push((l, e, is_vram, slot));
+                let mut proj_dsts = Vec::new();
+                for pi in 0..3 {
+                    let ptr = if is_vram {
+                        unsafe { vram_banks[pi].as_mut_ptr().add(slot * slot_b) }
+                    } else {
+                        unsafe { ram_banks[pi].as_mut_ptr().add(slot * slot_b) }
+                    };
+                    proj_dsts.push((ptr, slot_b, is_vram));
+                }
+                jobs.push(MoeExpertLoadJob { layer: l, eid: e, proj_dsts });
+            }
+        }
+        let proj_names = vec!["gate".to_string(), "up".to_string(), "down".to_string()];
+        let loaded = unsafe {
+            loader
+                .load_moe_experts_packed_proj(
+                    &store,
+                    "model.language_model.layers.{L}.mlp.experts.{E}",
+                    &proj_names,
+                    &jobs,
+                )
+                .unwrap()
+        };
+        assert_eq!(loaded, 8 * 3 * slot_b);
+        for (l, e, is_vram, slot) in assign {
+            for pi in 0..3 {
+                let got = if is_vram {
+                    &vram_banks[pi][slot * slot_b..(slot + 1) * slot_b]
+                } else {
+                    &ram_banks[pi][slot * slot_b..(slot + 1) * slot_b]
+                };
+                assert_eq!(got, expected[&(l, e, pi)].as_slice(), "mismatch L={} E={} pi={}", l, e, pi);
+            }
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+
+    #[test]
+    fn test_exl3_all_8_exporter_transforms_and_dst_nbytes_semantics() {
+        let tmp = std::env::temp_dir().join(format!("qwen4_exl3_xforms_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1. F16 ssm_beta [16] + ssm_alpha [16] -> concat_f16 [32]
+        let beta_vals: Vec<f32> = (0..16).map(|i| -0.5 + i as f32 * 0.125).collect();
+        let alpha_vals: Vec<f32> = (0..16).map(|i| 1.0 + i as f32 * 0.25).collect();
+        let beta_f16: Vec<u8> = beta_vals.iter().flat_map(|&v| f32_to_f16_rn(v).to_le_bytes()).collect();
+        let alpha_f16: Vec<u8> = alpha_vals.iter().flat_map(|&v| f32_to_f16_rn(v).to_le_bytes()).collect();
+
+        // 2. F16 hc_norm [16] -> f16_to_f32_add1
+        let hc_norm_vals: Vec<f32> = (0..16).map(|i| -0.25 + i as f32 * 0.0625).collect();
+        let hc_norm_f16: Vec<u8> = hc_norm_vals.iter().flat_map(|&v| f32_to_f16_rn(v).to_le_bytes()).collect();
+
+        // 3. BF16 q_norm [16] -> bf16_to_f32_add1; BF16 A_log [16] -> neg_exp_bf16_to_f32
+        let bf_vals: Vec<f32> = (0..16).map(|i| -1.0 + i as f32 * 0.25).collect();
+        let bf_bytes: Vec<u8> = bf_vals.iter().flat_map(|&v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect();
+
+        // 4. Single-tensor hc_up [64, 64] F16 (8192 B src) -> Q8_0 (4352 B dst!) with nbytes = 4352 (dst size!)
+        let up_f16: Vec<u8> = (0..(64 * 64))
+            .flat_map(|i| f32_to_f16_rn(((i % 61) as f32 - 30.0) * 0.03125).to_le_bytes())
+            .collect();
+        // 5. Multi-tensor hc_down_inject [256, 64] + [4, 64] F16 -> padded [272, 64] Q8_0 (18496 B dst!) with nbytes = 18496!
+        let down_f16: Vec<u8> = (0..(256 * 64))
+            .flat_map(|i| f32_to_f16_rn(((i % 53) as f32 - 26.0) * 0.03125).to_le_bytes())
+            .collect();
+        let inj_f16: Vec<u8> = (0..(4 * 64))
+            .flat_map(|i| f32_to_f16_rn(((i % 19) as f32 - 9.0) * 0.0625).to_le_bytes())
+            .collect();
+
+        write_test_safetensors(
+            &tmp.join("model-00001-of-00001.safetensors"),
+            &[
+                ("ssm.beta", "F16", &[16], &beta_f16),
+                ("ssm.alpha", "F16", &[16], &alpha_f16),
+                ("hc.norm", "F16", &[16], &hc_norm_f16),
+                ("q.norm", "BF16", &[16], &bf_bytes),
+                ("ssm.a_log", "BF16", &[16], &bf_bytes),
+                ("hc.up", "F16", &[64, 64], &up_f16),
+                ("hc.down", "F16", &[256, 64], &down_f16),
+                ("hc.inj", "F16", &[4, 64], &inj_f16),
+            ],
+        );
+
+        let store = SafetensorsStore::open_dir(&tmp).unwrap();
+        let loader = ParallelExl3Loader::new(&store, 4).unwrap();
+
+        let mut dst_concat = vec![0u8; 64];
+        let mut dst_f16_add1 = vec![0u8; 64];
+        let mut dst_bf16_add1 = vec![0u8; 64];
+        let mut dst_neg_exp = vec![0u8; 64];
+        let mut dst_up_q8 = vec![0u8; 64 * 2 * 34]; // 4352 B (< 8192 B source!)
+        let mut dst_di_q8 = vec![0u8; 272 * 2 * 34]; // 18496 B (nbytes = dst size!)
+
+        let jobs = vec![
+            DenseExl3Job {
+                tensors: vec!["ssm.beta".into(), "ssm.alpha".into()],
+                byte_offset: 0,
+                nbytes: 64,
+                transform: "concat_f16".into(),
+                dst_ptr: dst_concat.as_mut_ptr(),
+                dst_size: dst_concat.len(),
+                is_vram_rebar: true,
+            },
+            DenseExl3Job {
+                tensors: vec!["hc.norm".into()],
+                byte_offset: 0,
+                nbytes: 64,
+                transform: "f16_to_f32_add1".into(),
+                dst_ptr: dst_f16_add1.as_mut_ptr(),
+                dst_size: dst_f16_add1.len(),
+                is_vram_rebar: false,
+            },
+            DenseExl3Job {
+                tensors: vec!["q.norm".into()],
+                byte_offset: 0,
+                nbytes: 64,
+                transform: "bf16_to_f32_add1".into(),
+                dst_ptr: dst_bf16_add1.as_mut_ptr(),
+                dst_size: dst_bf16_add1.len(),
+                is_vram_rebar: false,
+            },
+            DenseExl3Job {
+                tensors: vec!["ssm.a_log".into()],
+                byte_offset: 0,
+                nbytes: 64,
+                transform: "neg_exp_bf16_to_f32".into(),
+                dst_ptr: dst_neg_exp.as_mut_ptr(),
+                dst_size: dst_neg_exp.len(),
+                is_vram_rebar: false,
+            },
+            DenseExl3Job {
+                tensors: vec!["hc.up".into()],
+                byte_offset: 0,
+                nbytes: dst_up_q8.len(), // exporter sets nbytes = dst bytes (< src bytes)!
+                transform: "f16_to_q8_0".into(),
+                dst_ptr: dst_up_q8.as_mut_ptr(),
+                dst_size: dst_up_q8.len(),
+                is_vram_rebar: true,
+            },
+            DenseExl3Job {
+                tensors: vec!["hc.down".into(), "hc.inj".into()],
+                byte_offset: 0,
+                nbytes: dst_di_q8.len(), // exporter sets nbytes = dst bytes!
+                transform: "f16_to_q8_0".into(),
+                dst_ptr: dst_di_q8.as_mut_ptr(),
+                dst_size: dst_di_q8.len(),
+                is_vram_rebar: true,
+            },
+        ];
+        unsafe { loader.load_dense_jobs(&store, &jobs).unwrap() };
+
+        // Verify concat_f16
+        assert_eq!(&dst_concat[..32], &beta_f16[..]);
+        assert_eq!(&dst_concat[32..64], &alpha_f16[..]);
+
+        // Verify f16_to_f32_add1, bf16_to_f32_add1, neg_exp_bf16_to_f32
+        for i in 0..16 {
+            let got_h = f32::from_le_bytes(dst_f16_add1[i * 4..i * 4 + 4].try_into().unwrap());
+            assert!((got_h - (hc_norm_vals[i] + 1.0)).abs() < 1e-6);
+
+            let bf_f = f32::from_bits(((bf_vals[i].to_bits() >> 16) as u32) << 16);
+            let got_b = f32::from_le_bytes(dst_bf16_add1[i * 4..i * 4 + 4].try_into().unwrap());
+            assert_eq!(got_b.to_bits(), (bf_f + 1.0f32).to_bits());
+
+            let got_e = f32::from_le_bytes(dst_neg_exp[i * 4..i * 4 + 4].try_into().unwrap());
+            assert!((got_e - (-bf_f.exp())).abs() < 1e-6);
+        }
+
+        // Verify single-tensor & multi-tensor Q8_0 with dst-size nbytes (no truncation!)
+        assert_eq!(dst_up_q8, pack_f16_to_q8_0(&up_f16, 64, 64).unwrap());
+        assert_eq!(dst_di_q8, pack_hc_down_inject_q8_0(&down_f16, &inj_f16, 64, 256, 4, 272).unwrap());
+
         let _ = fs::remove_dir_all(&tmp);
     }
 

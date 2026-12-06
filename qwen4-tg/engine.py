@@ -83,6 +83,8 @@ class EngineConfig:
   dflash_kv_window: int = 2048
   dflash_dynamic_k: tuple[int, ...] | None = None
   dflash_dynamic_k_thresh: float = 0.20
+  # Optional EXL3 safetensors directory (turboderp/Qwen4-35B-A3B-exl3)
+  exl3_dir: str | None = None
 
 
 @dataclass
@@ -264,6 +266,94 @@ class Qwen4Engine:
 
     load_s = time.perf_counter() - t0
     eng = cls(model, kv, cache, mtp_head, ple_tables, tokenizer, cfg, load_time_s=load_s, dflash_head=dflash_head)
+    if verbose:
+      print(eng.footprint_summary(), flush=True)
+    return eng
+
+  @classmethod
+  def from_exl3(cls, config: EngineConfig | None = None, *, verbose: bool = True) -> "Qwen4Engine":
+    from exl3_model import compute_exl3_auto_vram_budget_mb, load_exclusive_exl3_model
+
+    cfg = config if config is not None else EngineConfig()
+    assert cfg.exl3_dir, "EngineConfig.exl3_dir must be set for Qwen4Engine.from_exl3()"
+    exl3_dir = os.path.expanduser(cfg.exl3_dir)
+    t0 = time.perf_counter()
+
+    is_dflash = (cfg.drafter or "dflash2").lower() == "dflash2"
+    kv_q8 = bool(int(os.environ.get("QWEN4_KV_Q8", "0")))
+    if cfg.vram_budget_mb <= 0.0:
+      df_vram_mb = 0.0
+      if is_dflash:
+        from dflash_runner import estimate_dflash2_vram_mb
+        df_vram_mb = estimate_dflash2_vram_mb(
+          cfg.dflash_dtype, cfg.dflash_codebooks_device, min(cfg.dflash_kv_window, cfg.max_context),
+        )
+      eff_vram_mb = compute_exl3_auto_vram_budget_mb(
+        cfg.max_context,
+        kv_device=cfg.kv_device,
+        ram_device=cfg.ram_device,
+        chunk_size=cfg.chunk_size,
+        kv_q8=kv_q8,
+        dflash_vram_mb=df_vram_mb,
+      )
+      if verbose:
+        print(
+          f"[Engine] Auto VRAM budget for EXL3 ({os.path.basename(exl3_dir)}, kv_q8={int(kv_q8)}, "
+          f"dflash={df_vram_mb:.1f}MiB, max_context={cfg.max_context}): {eff_vram_mb:.1f} MiB",
+          flush=True,
+        )
+    else:
+      eff_vram_mb = cfg.vram_budget_mb
+
+    cache_cfg = ExclusiveCacheConfig(
+      vram_device=cfg.vram_device,
+      ram_device=cfg.ram_device,
+      ram_fallback_device=cfg.ram_fallback_device,
+      vram_budget_mb=eff_vram_mb,
+      evict_mode=cfg.evict_mode,
+      sync_swaps=cfg.sync_swaps,
+      max_promotes_per_step=cfg.max_promotes_per_step,
+      max_promotes_prefill=cfg.max_promotes_prefill,
+      max_prefill_chunk=cfg.chunk_size,
+      hot_profile_path=cfg.hot_profile_path,
+    )
+    ed_spec = cfg.embed_device
+    if ed_spec.endswith(":host"):
+      emb_dev: str | tuple[str, bool] = (ed_spec[:-5], True)
+    elif ed_spec.endswith(":vram"):
+      emb_dev = (ed_spec[:-5], False)
+    else:
+      emb_dev = (ed_spec, False)
+
+    model, kv, cache, ple_tables = load_exclusive_exl3_model(
+      exl3_dir,
+      max_context=cfg.max_context,
+      config=cache_cfg,
+      embed_device=emb_dev,
+      verbose=verbose,
+    )
+
+    dflash_head: Any | None = None
+    if is_dflash:
+      from dflash2_qwen4 import Qwen4DFlash2Head
+      dflash_head = Qwen4DFlash2Head.from_dir(
+        os.path.expanduser(cfg.dflash_dir),
+        device=cfg.vram_device,
+        weight_dtype=cfg.dflash_dtype,
+        codebooks_device=cfg.dflash_codebooks_device,
+        kv_window=min(cfg.dflash_kv_window, cfg.max_context),
+        verbose=verbose,
+      )
+      dflash_head.attach_target(model)
+
+    tokenizer: SimpleTokenizer | None = None
+    if os.path.isfile(os.path.join(exl3_dir, "tokenizer.json")):
+      tokenizer = SimpleTokenizer.from_hf(exl3_dir, "qwen4")
+      if getattr(tokenizer, "eos_id", 0) == 0 and kv.get("eos_token_id"):
+        tokenizer.eos_id = int(kv["eos_token_id"])
+
+    load_s = time.perf_counter() - t0
+    eng = cls(model, kv, cache, None, ple_tables, tokenizer, cfg, load_time_s=load_s, dflash_head=dflash_head)
     if verbose:
       print(eng.footprint_summary(), flush=True)
     return eng
@@ -674,6 +764,7 @@ def run_benchmark(engine: Qwen4Engine, args: argparse.Namespace) -> int:
 def main() -> int:
   ap = argparse.ArgumentParser(description="Unified Qwen4-35B-A3B Engine (ExclusiveMoECache + ple_cache + blk.40 MTP)")
   ap.add_argument("--model", default=DEFAULT_MODEL)
+  ap.add_argument("--exl3-dir", default=None, help="Optional EXL3 safetensors model directory (uses Qwen4Engine.from_exl3)")
   ap.add_argument("--max-context", type=int, default=4096)
   ap.add_argument("--vram-budget-mb", type=float, default=0.0, help="Dynamic MoE VRAM budget MiB (0 = auto-max for max_context)")
   ap.add_argument("--evict-mode", choices=("sdma", "nvme"), default="sdma")
@@ -747,9 +838,10 @@ def main() -> int:
     dflash_kv_window=args.dflash_kv_window,
     dflash_dynamic_k=dyn_k_tuple,
     dflash_dynamic_k_thresh=args.dynamic_k_thresh,
+    exl3_dir=args.exl3_dir,
   )
 
-  engine = Qwen4Engine.from_gguf(cfg, verbose=True)
+  engine = Qwen4Engine.from_exl3(cfg, verbose=True) if args.exl3_dir else Qwen4Engine.from_gguf(cfg, verbose=True)
   try:
     if args.bench or args.prompt is None:
       return run_benchmark(engine, args)

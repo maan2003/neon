@@ -59,8 +59,12 @@ pub struct PldBuiltTree {
 #[derive(Debug, Clone)]
 pub struct PldIndex {
     pub ngram: usize,
+    pub min_ngram: usize,
+    pub confirmed_3gram: bool,
     pub indexed_len: usize,
     table: HashMap<u64, MatchRing>,
+    fallback_table: Option<HashMap<u64, MatchRing>>,
+    table_3gram: Option<HashMap<u64, MatchRing>>,
 }
 
 #[inline]
@@ -88,16 +92,46 @@ fn measure_backward_match(seq: &[i32], match_end: usize, cap: usize) -> usize {
 
 impl PldIndex {
     pub fn new(ngram: usize) -> Self {
+        let n = ngram.max(1);
+        Self::with_min_ngram(n, n)
+    }
+
+    /// Construct a `PldIndex` trying `ngram` first and optionally falling back to `min_ngram` (`< ngram`)
+    /// when `ngram` has no match (zero overhead when `min_ngram == ngram`!).
+    pub fn with_min_ngram(ngram: usize, min_ngram: usize) -> Self {
+        Self::with_options(ngram, min_ngram, false)
+    }
+
+    /// Construct a `PldIndex` with optional `min_ngram` fallback and opt-in high-precision
+    /// `confirmed_3gram` fallback (fires ONLY if no `>=4`-gram match exists AND the trailing 3-gram
+    /// appeared `>=2` times earlier with the 2 most recent occurrences agreeing on the next 2 tokens!).
+    pub fn with_options(ngram: usize, min_ngram: usize, confirmed_3gram: bool) -> Self {
+        let n = ngram.max(1);
+        let mn = min_ngram.clamp(1, n);
         Self {
-            ngram: ngram.max(1),
+            ngram: n,
+            min_ngram: mn,
+            confirmed_3gram,
             indexed_len: 0,
             table: HashMap::new(),
+            fallback_table: if mn < n { Some(HashMap::new()) } else { None },
+            table_3gram: if confirmed_3gram && n > 3 {
+                Some(HashMap::new())
+            } else {
+                None
+            },
         }
     }
 
     pub fn clear(&mut self) {
         self.indexed_len = 0;
         self.table.clear();
+        if let Some(ref mut ft) = self.fallback_table {
+            ft.clear();
+        }
+        if let Some(ref mut t3) = self.table_3gram {
+            t3.clear();
+        }
     }
 
     pub fn reset_to_prefix(&mut self, eff_start_pos: usize) {
@@ -111,19 +145,47 @@ impl PldIndex {
         if lim < self.indexed_len {
             self.clear();
         }
-        if lim < self.ngram {
-            self.indexed_len = lim;
-            return;
-        }
-        let start_end = (self.indexed_len + 1).max(self.ngram);
-        if start_end <= lim {
-            let need = lim - start_end + 1;
-            if self.table.capacity() < self.table.len() + need {
-                self.table.reserve(need);
+        if lim >= self.ngram {
+            let start_end = (self.indexed_len + 1).max(self.ngram);
+            if start_end <= lim {
+                let need = lim - start_end + 1;
+                if self.table.capacity() < self.table.len() + need {
+                    self.table.reserve(need);
+                }
+                for end in start_end..=lim {
+                    let h = hash_ngram(&seq[end - self.ngram..end]);
+                    self.table.entry(h).or_default().push(end);
+                }
             }
-            for end in start_end..=lim {
-                let h = hash_ngram(&seq[end - self.ngram..end]);
-                self.table.entry(h).or_default().push(end);
+        }
+        if let Some(ref mut ft) = self.fallback_table {
+            if lim >= self.min_ngram {
+                let start_end = (self.indexed_len + 1).max(self.min_ngram);
+                if start_end <= lim {
+                    let need = lim - start_end + 1;
+                    if ft.capacity() < ft.len() + need {
+                        ft.reserve(need);
+                    }
+                    for end in start_end..=lim {
+                        let h = hash_ngram(&seq[end - self.min_ngram..end]);
+                        ft.entry(h).or_default().push(end);
+                    }
+                }
+            }
+        }
+        if let Some(ref mut t3) = self.table_3gram {
+            if lim >= 3 {
+                let start_end = (self.indexed_len + 1).max(3);
+                if start_end <= lim {
+                    let need = lim - start_end + 1;
+                    if t3.capacity() < t3.len() + need {
+                        t3.reserve(need);
+                    }
+                    for end in start_end..=lim {
+                        let h = hash_ngram(&seq[end - 3..end]);
+                        t3.entry(h).or_default().push(end);
+                    }
+                }
             }
         }
         self.indexed_len = lim;
@@ -136,22 +198,22 @@ impl PldIndex {
 
     /// Return all valid strictly-earlier exact N-gram matches (`(match_end, back_match_len)`)
     /// ordered from most recent to oldest (up to 4).
-    pub fn recent_matches(&self, seq: &[i32]) -> Vec<(usize, usize)> {
+    fn scan_table(table: &HashMap<u64, MatchRing>, n: usize, seq: &[i32]) -> Vec<(usize, usize)> {
         let len = seq.len();
-        if len <= self.ngram {
+        if len <= n {
             return Vec::new();
         }
-        let tail = &seq[len - self.ngram..len];
+        let tail = &seq[len - n..len];
         let h = hash_ngram(tail);
-        let Some(ring) = self.table.get(&h) else {
+        let Some(ring) = table.get(&h) else {
             return Vec::new();
         };
         let mut out = Vec::with_capacity(4);
         for match_end in ring.iter_recent() {
-            if match_end < self.ngram || match_end >= len {
+            if match_end < n || match_end >= len {
                 continue;
             }
-            if &seq[match_end - self.ngram..match_end] != tail {
+            if &seq[match_end - n..match_end] != tail {
                 continue;
             }
             let back_len = measure_backward_match(seq, match_end, 32);
@@ -160,10 +222,21 @@ impl PldIndex {
         out
     }
 
+    pub fn recent_matches(&self, seq: &[i32]) -> Vec<(usize, usize)> {
+        let primary = Self::scan_table(&self.table, self.ngram, seq);
+        if !primary.is_empty() {
+            return primary;
+        }
+        if let Some(ref ft) = self.fallback_table {
+            return Self::scan_table(ft, self.min_ngram, seq);
+        }
+        Vec::new()
+    }
+
     /// Most recent strictly-earlier continuation of exact length `k_want`, plus its full backward match length.
     pub fn lookup_with_match_len(&self, seq: &[i32], k_want: usize) -> Option<(Vec<i32>, usize)> {
         let len = seq.len();
-        if k_want == 0 || len < self.ngram + k_want {
+        if k_want == 0 || len < self.min_ngram + k_want {
             return None;
         }
         for (match_end, back_len) in self.recent_matches(seq) {
@@ -188,6 +261,68 @@ impl PldIndex {
             .unwrap_or(0)
     }
 
+    /// High-precision confirmed-3gram fallback:
+    /// Returns `Some((most_recent_end, agreed_cont_len))` ONLY IF:
+    ///   1. `confirmed_3gram` is enabled and NO primary (`>=4`-gram) match exists,
+    ///   2. The trailing 3-gram `seq[len-3..len]` appeared `>= 2` times strictly earlier in `seq`,
+    ///   3. The **2 most recent occurrences** `(e1, e2)` agreed on at least the **exact next 2 tokens**
+    ///      (`seq[e1] == seq[e2] && seq[e1+1] == seq[e2+1]`).
+    /// `agreed_cont_len` counts how many consecutive continuation tokens agreed between `e1` and `e2` (up to 8),
+    /// enabling self-calibrating draft length (`agreed >= 4 -> K=5`, `2..=3 -> K=3`).
+    pub fn lookup_confirmed_3gram(&self, seq: &[i32]) -> Option<(usize, usize)> {
+        if !self.confirmed_3gram {
+            return None;
+        }
+        let t3 = self.table_3gram.as_ref()?;
+        let len = seq.len();
+        if len < 5 {
+            return None;
+        }
+        // Primary >=4-gram ALWAYS takes priority!
+        if !self.recent_matches(seq).is_empty() {
+            return None;
+        }
+        let matches = Self::scan_table(t3, 3, seq);
+        if matches.len() < 2 {
+            return None;
+        }
+        let e1 = matches[0].0;
+        let e2 = matches[1].0;
+        if e1 + 2 > len || e2 + 2 > len {
+            return None;
+        }
+        if seq[e1] != seq[e2] || seq[e1 + 1] != seq[e2 + 1] {
+            return None;
+        }
+        let max_agree = (len - e1).min(len - e2).min(8);
+        let mut agreed = 2usize;
+        while agreed < max_agree && seq[e1 + agreed] == seq[e2 + agreed] {
+            agreed += 1;
+        }
+        Some((e1, agreed))
+    }
+
+    /// Self-calibrating confirmed-3gram continuation picker:
+    /// - `agreed >= 4` -> prefers `K=5` (falls back to `K=3`),
+    /// - `agreed in 2..=3` -> picks `K=3`.
+    /// Respects `avail_ks` (descending available linear bundles) and `max_k`.
+    pub fn lookup_confirmed_3gram_continuation(
+        &self,
+        seq: &[i32],
+        avail_ks: &[usize],
+        max_k: usize,
+    ) -> Option<(Vec<i32>, usize)> {
+        let (e1, agreed) = self.lookup_confirmed_3gram(seq)?;
+        let cap_k = if agreed >= 4 { 5usize } else { 3usize }.min(max_k);
+        let len = seq.len();
+        for &k in avail_ks {
+            if k <= cap_k && e1 + k <= len {
+                return Some((seq[e1..e1 + k].to_vec(), agreed));
+            }
+        }
+        None
+    }
+
     /// Build a zero-ms Multi-Continuation PLD trie of exact size `t_target` (`6` or `8`) from the
     /// up-to-4 most recent suffix matches, already reordered in Heavy-Light DFS pre-order and
     /// encoded into canonical 64-byte `io_tree_meta`!
@@ -197,7 +332,7 @@ impl PldIndex {
     ///   recency and branching at divergence points (e.g. primary depth 3–5 + secondary depth 2 + tertiary depth 1–2)!
     pub fn build_pld_tree(&self, seq: &[i32], t_target: usize) -> Option<PldBuiltTree> {
         let len = seq.len();
-        if t_target < 2 || len <= self.ngram {
+        if t_target < 2 || len <= self.min_ngram {
             return None;
         }
         let matches = self.recent_matches(seq);
@@ -761,4 +896,107 @@ mod tests {
         assert_eq!(hit, Some(exp_cont));
         assert!(elapsed_ms < 25.0, "20K PLD index+lookup took {:.2} ms", elapsed_ms);
     }
+
+    #[test]
+    fn test_pld_confirmed_3gram_precision_and_self_calibrating_k() {
+        let avail_ks = [7usize, 5, 3];
+
+        // 1. Single-occurrence 3-gram -> MUST be rejected (None)!
+        let mut p1 = PldIndex::with_options(4, 4, true);
+        let s_single = vec![99, 10, 20, 30, 101, 102, 103, 104, 105, 88, 10, 20, 30];
+        p1.sync_before_lookup(&s_single);
+        assert_eq!(p1.max_match_len(&s_single), 0);
+        assert_eq!(p1.lookup_confirmed_3gram(&s_single), None);
+        assert_eq!(p1.lookup_confirmed_3gram_continuation(&s_single, &avail_ks, 7), None);
+
+        // 2. Two-occurrence 3-gram with DISAGREEING next-2 tokens -> MUST be rejected (None)!
+        let mut p2 = PldIndex::with_options(4, 4, true);
+        // First occurrence followed by [101, 102, 103]; second followed by [101, 999, 103] (2nd token differs!)
+        let s_disagree = vec![
+            1, 10, 20, 30, 101, 102, 103, 104,
+            2, 10, 20, 30, 101, 999, 103, 104,
+            3, 10, 20, 30,
+        ];
+        p2.sync_before_lookup(&s_disagree);
+        assert_eq!(p2.max_match_len(&s_disagree), 0);
+        assert_eq!(p2.lookup_confirmed_3gram(&s_disagree), None);
+
+        // First token differs completely -> also rejected!
+        let mut p2b = PldIndex::with_options(4, 4, true);
+        let s_disagree_first = vec![
+            1, 10, 20, 30, 101, 102, 103,
+            2, 10, 20, 30, 201, 102, 103,
+            3, 10, 20, 30,
+        ];
+        p2b.sync_before_lookup(&s_disagree_first);
+        assert_eq!(p2b.lookup_confirmed_3gram(&s_disagree_first), None);
+
+        // 3a. Two-occurrence 3-gram agreeing on EXACTLY 2 tokens -> fires with K=3 from most recent occurrence!
+        let mut p3 = PldIndex::with_options(4, 4, true);
+        let s_agree2 = vec![
+            1, 10, 20, 30, 101, 102, 555, 556, 557,
+            2, 10, 20, 30, 101, 102, 777, 778, 779,
+            3, 10, 20, 30,
+        ];
+        p3.sync_before_lookup(&s_agree2);
+        assert_eq!(p3.max_match_len(&s_agree2), 0);
+        let (e1, agreed2) = p3.lookup_confirmed_3gram(&s_agree2).expect("must confirm 3-gram");
+        assert_eq!(agreed2, 2);
+        assert_eq!(&s_agree2[e1..e1 + 3], &[101, 102, 777]);
+        let (cont3, ag) = p3
+            .lookup_confirmed_3gram_continuation(&s_agree2, &avail_ks, 7)
+            .expect("must pick K=3");
+        assert_eq!(ag, 2);
+        assert_eq!(cont3, vec![101, 102, 777]); // K=3 from most recent occurrence!
+
+        // 3b. Two-occurrence 3-gram agreeing on >=4 tokens -> self-calibrates to K=5!
+        let mut p4 = PldIndex::with_options(4, 4, true);
+        let s_agree4 = vec![
+            1, 10, 20, 30, 101, 102, 103, 104, 555, 556,
+            2, 10, 20, 30, 101, 102, 103, 104, 888, 889,
+            3, 10, 20, 30,
+        ];
+        p4.sync_before_lookup(&s_agree4);
+        let (cont5, ag4) = p4
+            .lookup_confirmed_3gram_continuation(&s_agree4, &avail_ks, 7)
+            .expect("must pick K=5");
+        assert_eq!(ag4, 4);
+        assert_eq!(cont5, vec![101, 102, 103, 104, 888]); // K=5 from most recent occurrence!
+
+        // 4. Primary >=4-gram ALWAYS takes priority over confirmed-3gram!
+        let mut p5 = PldIndex::with_options(4, 4, true);
+        let s_pri4 = vec![
+            5, 10, 20, 30, 401, 402, 403, 404, 405,
+            2, 10, 20, 30, 101, 102, 103, 104, 105,
+            3, 10, 20, 30, 101, 102, 103, 104, 105,
+            5, 10, 20, 30, // matches 4-gram [5, 10, 20, 30] -> [401..]!
+        ];
+        p5.sync_before_lookup(&s_pri4);
+        assert!(p5.max_match_len(&s_pri4) >= 4);
+        assert_eq!(p5.lookup(&s_pri4, 5), Some(vec![401, 402, 403, 404, 405]));
+        // Confirmed-3gram yields None when primary >=4-gram exists
+        assert_eq!(p5.lookup_confirmed_3gram(&s_pri4), None);
+
+        // 5. Default OFF (confirmed_3gram=false) preserves exact existing behavior -> None!
+        let mut p_off = PldIndex::new(4);
+        p_off.sync_before_lookup(&s_agree4);
+        assert_eq!(p_off.lookup_confirmed_3gram(&s_agree4), None);
+    }
+
+    #[test]
+    fn test_pld_min_ngram_fallback_4_to_3() {
+        let mut pld = PldIndex::with_min_ngram(4, 3);
+        // History has `[10, 20, 30, 40, 50, 60, 70, 80, 90, 100]` followed by a 3-gram suffix `[20, 30, 40]` (no 4-gram match!)
+        let seq = vec![10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 999, 20, 30, 40];
+        pld.sync_before_lookup(&seq);
+        let cont = pld.lookup(&seq, 5).expect("expected N=3 fallback match");
+        assert_eq!(cont, vec![50, 60, 70, 80, 90]);
+        assert_eq!(pld.max_match_len(&seq), 3);
+
+        // Strict N=4 (default PldIndex::new(4)) returns None on a 3-gram-only suffix
+        let mut strict = PldIndex::new(4);
+        strict.sync_before_lookup(&seq);
+        assert!(strict.lookup(&seq, 5).is_none());
+    }
+
 }

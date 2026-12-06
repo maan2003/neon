@@ -12,7 +12,7 @@
 #![allow(dead_code)]
 
 use crate::kfd::{AllocKind, KfdBuffer, KfdRuntime, Sdma6Builder};
-use crate::loader::ParallelGgufLoader;
+use crate::exl3::{Exl3TokenEmbedTable, MoeExpertLoadJob};
 use crate::manifest::{EngineManifest, Manifest, ManifestOp, MoeBankSpec, SharedSlotSpec};
 use crate::moe_cache::{ExclusiveCacheConfig, ExclusiveMoECache};
 use crate::pld::{verify_pld_point_mass_sparse, verify_tree_deterministic_pld_sparse, PldBuiltTree, PldIndex};
@@ -21,10 +21,10 @@ use crate::tree::{
     choose_next_tree_draft_mode, compute_ple_tree_rows, ddtree_packed_i32_len, encode_commit_meta_u32,
     pack_commit_meta, unpack_ddtree_packed, verify_tree_stochastic_sparse, DecodeMode,
 };
-use crate::runner::{hash_bytes_128, is_poolable_vram_scratch, measure_manifest_vram_scratch, AotGraphRunner, SharedGraphMemory};
+use crate::runner::{hash_bytes_128, is_poolable_vram_scratch, measure_manifest_vram_scratch, AotGraphRunner, ModelWeights, SharedGraphMemory};
 use crate::tokenizer::{Qwen4Tokenizer, StreamUtf8Decoder};
 use std::collections::BTreeMap;
-use crate::weights::{GgufModel, RebarSlotCopier};
+use crate::weights::RebarSlotCopier;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -45,9 +45,14 @@ pub struct GenerateConfig {
     pub dynamic_k_thresholds: Option<Vec<f64>>,
     pub dynamic_k_streak: usize,
     pub profile_verify: bool,
+    pub profile_draft: bool,
+    pub profile_prefill: bool,
     pub tree_verify_modes: Option<Vec<usize>>,
     pub pld_enabled: bool,
     pub pld_ngram: usize,
+    pub pld_min_ngram: usize,
+    pub pld_confirmed_3gram: bool,
+    pub pld_k7_min_mlen: usize,
     pub adaptive_moe_swaps: bool,
 }
 
@@ -66,9 +71,14 @@ impl Default for GenerateConfig {
             dynamic_k_thresholds: None,
             dynamic_k_streak: 0,
             profile_verify: false,
+            profile_draft: false,
+            profile_prefill: false,
             tree_verify_modes: None,
             pld_enabled: false,
             pld_ngram: 5,
+            pld_min_ngram: 0,
+            pld_confirmed_3gram: false,
+            pld_k7_min_mlen: 5,
             adaptive_moe_swaps: true,
         }
     }
@@ -309,7 +319,21 @@ pub fn unpack_rdna3_qpacked(raw_f32: &[f32], n_slots: usize, compact_m: usize) -
             }
         }
         if r_ids.is_empty() {
-            let fallback_id = if !ids.is_empty() && ids[0] >= 0.0 { ids[0] as i32 } else { 0 };
+            use std::sync::atomic::{AtomicUsize, Ordering as AOrd};
+            static NAN_WARNS: AtomicUsize = AtomicUsize::new(0);
+            let fallback_id = if !ids.is_empty() && ids[0].is_finite() && ids[0] >= 0.0 {
+                ids[0] as i32
+            } else {
+                0
+            };
+            if NAN_WARNS.fetch_add(1, AOrd::Relaxed) < 3 {
+                let p0 = ps.first().copied().unwrap_or(f32::NAN);
+                let i0 = ids.first().copied().unwrap_or(f32::NAN);
+                eprintln!(
+                    "[qwen4-rs WARN] unpack_rdna3_qpacked slot {} had empty/NaN probs (p0={}, i0={}) -> fallback tok={}",
+                    s, p0, i0, fallback_id
+                );
+            }
             r_ids.push(fallback_id);
             r_ps.push(1.0);
         }
@@ -1088,14 +1112,221 @@ pub struct TreeBundleRunners {
     pub commit_meta_slot: String,
 }
 
+/// Per-swap raw copy descriptor executed asynchronously on `MoESwapWorker` while `AMD:0 Compute`
+/// runs `rewind + commit_decode + draft` and main thread runs `stage_ple_rows`!
+pub struct SwapCopyDesc {
+    /// Per-projection `(ram_ptr, vram_ptr, stg_ptr, expert_bytes)`.
+    pub projs: Vec<(usize, usize, usize, usize)>,
+    /// Up to 6 coherent `(slot_map_entry_ptr, new_i32_val)` updates.
+    pub slot_writes: Vec<(usize, i32)>,
+}
+
+/// Asynchronous background job: wait for `AMD:0 SDMA:0` VRAM->staging completion signal,
+/// execute ReBAR promote (`RAM -> VRAM`) + `staging -> RAM` copy, flip coherent `moe_slot_map_*`,
+/// and issue `fence(SeqCst)` — 100% overlapped with `draft` + `PLE`!
+pub struct MoeSwapJob {
+    /// HostUncachedGtt SDMA6 completion signal pointer (`*const u64`), or `0` if pre-signaled.
+    pub sig_ptr: usize,
+    pub timeout_ms: u64,
+    pub swaps: Vec<SwapCopyDesc>,
+}
+
+struct MoeWorkerState {
+    generation: u64,
+    shutdown: bool,
+    job: Option<MoeSwapJob>,
+    last_swaps: usize,
+    last_bg_ns: u128,
+    last_err: Option<String>,
+}
+
+struct MoeWorkerShared {
+    done: std::sync::atomic::AtomicBool,
+    state: std::sync::Mutex<MoeWorkerState>,
+    cv_work: std::sync::Condvar,
+    cv_done: std::sync::Condvar,
+}
+
+/// Persistent 1-thread background worker overlapping MoE SDMA wait + ReBAR promote + RAM writeback
+/// + coherent `slot_map` flip with `DFlash-2 draft` (~2.3 ms) and `PLE` staging (~0.4 ms)!
+pub struct MoESwapWorker {
+    shared: std::sync::Arc<MoeWorkerShared>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    inflight: bool,
+}
+
+impl MoESwapWorker {
+    pub fn new() -> Self {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Condvar, Mutex};
+        let shared = Arc::new(MoeWorkerShared {
+            done: AtomicBool::new(true),
+            state: Mutex::new(MoeWorkerState {
+                generation: 0,
+                shutdown: false,
+                job: None,
+                last_swaps: 0,
+                last_bg_ns: 0,
+                last_err: None,
+            }),
+            cv_work: Condvar::new(),
+            cv_done: Condvar::new(),
+        });
+        let sh = Arc::clone(&shared);
+        let handle = std::thread::spawn(move || {
+            let mut seen_gen = 0u64;
+            loop {
+                let job = {
+                    let mut st = sh.state.lock().unwrap();
+                    while !st.shutdown && st.generation == seen_gen {
+                        st = sh.cv_work.wait(st).unwrap();
+                    }
+                    if st.shutdown {
+                        return;
+                    }
+                    seen_gen = st.generation;
+                    match st.job.take() {
+                        Some(j) => j,
+                        None => continue,
+                    }
+                };
+
+                let t_bg = Instant::now();
+                let mut err: Option<String> = None;
+                let n_swaps = job.swaps.len();
+
+                // 1. Wait for AMD:0 SDMA:0 VRAM->staging completion signal (pure userspace poll!)
+                if job.sig_ptr != 0 {
+                    let sig_p = job.sig_ptr as *const u64;
+                    let timeout = Duration::from_millis(job.timeout_ms.max(100));
+                    let mut spins: u32 = 0;
+                    loop {
+                        let cur = unsafe { std::ptr::read_volatile(sig_p) };
+                        if cur >= 1 {
+                            fence(Ordering::Acquire);
+                            break;
+                        }
+                        spins = spins.wrapping_add(1);
+                        if (spins & 0xfff) == 0 && t_bg.elapsed() >= timeout {
+                            err = Some(format!(
+                                "MoESwapWorker timeout waiting for SDMA6 signal >= 1 (got {}) after {} ms",
+                                cur, job.timeout_ms
+                            ));
+                            break;
+                        }
+                        std::hint::spin_loop();
+                    }
+                }
+
+                // 2. Execute ReBAR promote (RAM -> VRAM), staging -> RAM writeback, and atomic XOR slot_map flip!
+                if err.is_none() {
+                    for sw in &job.swaps {
+                        for &(rb_ptr, vb_ptr, stg_ptr, eb) in &sw.projs {
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(rb_ptr as *const u8, vb_ptr as *mut u8, eb);
+                                fence(Ordering::Release);
+                                std::ptr::copy_nonoverlapping(stg_ptr as *const u8, rb_ptr as *mut u8, eb);
+                            }
+                        }
+                        for &(sm_ptr, val) in &sw.slot_writes {
+                            unsafe {
+                                std::ptr::write_volatile(sm_ptr as *mut i32, val);
+                            }
+                        }
+                    }
+                    fence(Ordering::SeqCst);
+                }
+
+                let bg_ns = t_bg.elapsed().as_nanos();
+                {
+                    let mut st = sh.state.lock().unwrap();
+                    st.last_swaps = if err.is_none() { n_swaps } else { 0 };
+                    st.last_bg_ns = bg_ns;
+                    st.last_err = err;
+                    sh.done.store(true, Ordering::Release);
+                    sh.cv_done.notify_one();
+                }
+            }
+        });
+        Self {
+            shared,
+            handle: Some(handle),
+            inflight: false,
+        }
+    }
+
+    pub fn submit(&mut self, job: MoeSwapJob) -> Result<(), String> {
+        if self.inflight {
+            let _ = self.join()?;
+        }
+        let mut st = self.shared.state.lock().unwrap();
+        st.last_err = None;
+        st.last_swaps = 0;
+        st.last_bg_ns = 0;
+        st.job = Some(job);
+        st.generation += 1;
+        self.shared.done.store(false, Ordering::Release);
+        self.shared.cv_work.notify_one();
+        self.inflight = true;
+        Ok(())
+    }
+
+    /// Ensure any in-flight background MoE swap has finished (returns `(n_swaps, exposed_wait_ns, bg_ns)`).
+    /// Lock-free fast path (`< 50 ns`) when the background swap already completed during `draft + ple`!
+    pub fn join(&mut self) -> Result<(usize, u128, u128), String> {
+        if !self.inflight {
+            return Ok((0, 0, 0));
+        }
+        let t_w = Instant::now();
+        if !self.shared.done.load(Ordering::Acquire) {
+            let mut st = self.shared.state.lock().unwrap();
+            while !self.shared.done.load(Ordering::Acquire) {
+                st = self.shared.cv_done.wait(st).unwrap();
+            }
+        }
+        let wait_ns = t_w.elapsed().as_nanos();
+        self.inflight = false;
+        let mut st = self.shared.state.lock().unwrap();
+        let err = st.last_err.take();
+        let n = st.last_swaps;
+        let bg = st.last_bg_ns;
+        drop(st);
+        if let Some(e) = err {
+            return Err(e);
+        }
+        Ok((n, wait_ns, bg))
+    }
+
+    #[inline]
+    pub fn is_inflight(&self) -> bool {
+        self.inflight
+    }
+}
+
+impl Drop for MoESwapWorker {
+    fn drop(&mut self) {
+        let _ = self.join();
+        {
+            let mut st = self.shared.state.lock().unwrap();
+            st.shutdown = true;
+            self.shared.cv_work.notify_one();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 pub struct Qwen4RustEngine {
     pub em: EngineManifest,
     pub rt: KfdRuntime,
-    pub gguf: GgufModel,
+    pub weights: ModelWeights,
+    pub exl3_embed: Option<Exl3TokenEmbedTable>,
     pub tokenizer: Qwen4Tokenizer,
     pub ple_cache: Option<PlePreadCache>,
     pub moe_cache: Option<ExclusiveMoECache>,
     pub multi_moe: Option<MultiBankMoECtrl>,
+    pub moe_worker: Option<MoESwapWorker>,
     pub shared_slots: HashMap<String, KfdBuffer>,
     pub _shared_pool: SharedGraphMemory,
     pub sdma_evict_staging: Option<KfdBuffer>,
@@ -1423,71 +1654,98 @@ pub fn plan_shared_slot_aliasing_with_scratch(
     }
 
     // `gdn_rb_*` and `ple_rb_*` are 100% GPU-internal decode-only rollback slots (zero CPU reads/writes!)
-    let can_alias_rb_into_scratch = !prefill_touches_rb
+    // Greedily pack as many `_rb_` slots as fit into `[cand_rb_base .. scratch_arena_amd0_bytes]`:
+    //   - When ALL fit (e.g. GGUF `v10b`/`v11` 112.7 MiB arena): packs 100% of `78.40 MiB` identically!
+    //   - When partially fitting (e.g. EXL3 `v12` 86.63 MiB arena, `decode_max=22.28 MiB` -> `62.63 MiB` window):
+    //     packs all `60.00 MiB` of `gdn_rb_saved_S_{0..29}` + any fitting `rb_groups` into scratch,
+    //     packs remaining overflow `_rb_` into ONE dedicated decode-only pool, and aliases prefill-only
+    //     `io_df_aux_prefill*` (`10.0 MiB`) at offset 0 of that dedicated pool if it fits!
+    let can_pack_any_rb_into_scratch = !prefill_touches_rb
         && rb_need_cursor > 0
-        && scratch_arena_amd0_bytes >= cand_rb_base.saturating_add(rb_need_cursor);
+        && scratch_arena_amd0_bytes > cand_rb_base;
 
-    if can_alias_rb_into_scratch {
+    let mut overflow_s_slots: Vec<&SharedSlotSpec> = Vec::new();
+    let mut overflow_rb_groups: Vec<(String, Vec<&SharedSlotSpec>, usize)> = Vec::new();
+
+    if can_pack_any_rb_into_scratch {
         let mut cursor = cand_rb_base;
         for s in &s_slots {
-            cursor = (cursor + 4095) & !4095;
-            scratch_amd0_bindings.push((s.name.clone(), cursor));
-            cursor += s.size_bytes;
-            rb_scratch_reclaimed_bytes += s.size_bytes;
-        }
-        for members in rb_groups.values() {
-            let max_sz = members.iter().map(|s| s.size_bytes).max().unwrap_or(4096);
-            let sum_sz: usize = members.iter().map(|s| s.size_bytes).sum();
-            rb_reclaimed_bytes += sum_sz.saturating_sub(max_sz);
-            cursor = (cursor + 4095) & !4095;
-            for s in members {
-                scratch_amd0_bindings.push((s.name.clone(), cursor));
+            let aligned = (cursor + 4095) & !4095;
+            if aligned.saturating_add(s.size_bytes) <= scratch_arena_amd0_bytes {
+                scratch_amd0_bindings.push((s.name.clone(), aligned));
+                cursor = aligned + s.size_bytes;
+                rb_scratch_reclaimed_bytes += s.size_bytes;
+            } else {
+                overflow_s_slots.push(*s);
             }
-            cursor += max_sz;
-            rb_scratch_reclaimed_bytes += max_sz;
-        }
-        scratch_rb_base = cand_rb_base;
-        scratch_rb_end = cursor;
-        debug_assert!(scratch_rb_end <= scratch_arena_amd0_bytes);
-    } else {
-        // Fallback: pack `gdn_rb_saved_S_*` into ONE contiguous pool & alias `io_df_aux_prefill*` at offset 0
-        if !s_slots.is_empty() {
-            let mut cursor = 0usize;
-            let mut bindings = Vec::with_capacity(s_slots.len() + pf_aux_slots.len());
-            let mut any_cpu = false;
-            for s in &s_slots {
-                cursor = (cursor + 4095) & !4095;
-                bindings.push((s.name.clone(), cursor));
-                cursor += s.size_bytes;
-                any_cpu |= s.cpu_access;
-            }
-            let max_pf_aux = pf_aux_slots.iter().map(|s| s.size_bytes).max().unwrap_or(0);
-            let pf_aux_sum: usize = pf_aux_slots.iter().map(|s| s.size_bytes).sum();
-            if !pf_aux_slots.is_empty() && cursor >= max_pf_aux {
-                for s in &pf_aux_slots {
-                    bindings.push((s.name.clone(), 0));
-                }
-                aux_reclaimed_bytes += pf_aux_sum;
-                pf_aux_slots.clear();
-            }
-            let dev = s_slots[0].device.clone();
-            let alloc_sz = cursor.max(4096);
-            pooled_vram_bytes += alloc_sz;
-            backings.push(PlannedBackingBuf {
-                key: "__pool_gdn_rb_saved_S".to_string(),
-                device: dev,
-                size_bytes: alloc_sz,
-                host: false,
-                uncached: false,
-                cpu_access: any_cpu,
-                kind: "gdn_rb_pool".to_string(),
-                bindings,
-            });
         }
         for (key, members) in rb_groups {
             let max_sz = members.iter().map(|s| s.size_bytes).max().unwrap_or(4096);
             let sum_sz: usize = members.iter().map(|s| s.size_bytes).sum();
             rb_reclaimed_bytes += sum_sz.saturating_sub(max_sz);
+            let aligned = (cursor + 4095) & !4095;
+            if aligned.saturating_add(max_sz) <= scratch_arena_amd0_bytes {
+                for s in &members {
+                    scratch_amd0_bindings.push((s.name.clone(), aligned));
+                }
+                cursor = aligned + max_sz;
+                rb_scratch_reclaimed_bytes += max_sz;
+            } else {
+                overflow_rb_groups.push((key, members, max_sz));
+            }
+        }
+        if !scratch_amd0_bindings.is_empty() {
+            scratch_rb_base = cand_rb_base;
+            scratch_rb_end = cursor;
+            debug_assert!(scratch_rb_end <= scratch_arena_amd0_bytes);
+        }
+    } else {
+        overflow_s_slots = s_slots;
+        for (key, members) in rb_groups {
+            let max_sz = members.iter().map(|s| s.size_bytes).max().unwrap_or(4096);
+            let sum_sz: usize = members.iter().map(|s| s.size_bytes).sum();
+            rb_reclaimed_bytes += sum_sz.saturating_sub(max_sz);
+            overflow_rb_groups.push((key, members, max_sz));
+        }
+    }
+
+    // Allocate dedicated VRAM for any `_rb_` slots that did not fit in `scratch_arena_amd0`.
+    // When `!prefill_touches_rb` and we have a partial overflow, pack ALL overflow `_rb_` into ONE
+    // contiguous dedicated pool so prefill-only `io_df_aux_prefill*` can safely alias at offset 0!
+    if !overflow_s_slots.is_empty() && scratch_amd0_bindings.is_empty() {
+        // Pure fallback (none in scratch): preserve exact legacy `__pool_gdn_rb_saved_S` + per-group layout
+        let mut cursor = 0usize;
+        let mut bindings = Vec::with_capacity(overflow_s_slots.len() + pf_aux_slots.len());
+        let mut any_cpu = false;
+        for s in &overflow_s_slots {
+            cursor = (cursor + 4095) & !4095;
+            bindings.push((s.name.clone(), cursor));
+            cursor += s.size_bytes;
+            any_cpu |= s.cpu_access;
+        }
+        let max_pf_aux = pf_aux_slots.iter().map(|s| s.size_bytes).max().unwrap_or(0);
+        let pf_aux_sum: usize = pf_aux_slots.iter().map(|s| s.size_bytes).sum();
+        if !pf_aux_slots.is_empty() && cursor >= max_pf_aux {
+            for s in &pf_aux_slots {
+                bindings.push((s.name.clone(), 0));
+            }
+            aux_reclaimed_bytes += pf_aux_sum;
+            pf_aux_slots.clear();
+        }
+        let dev = overflow_s_slots[0].device.clone();
+        let alloc_sz = cursor.max(4096);
+        pooled_vram_bytes += alloc_sz;
+        backings.push(PlannedBackingBuf {
+            key: "__pool_gdn_rb_saved_S".to_string(),
+            device: dev,
+            size_bytes: alloc_sz,
+            host: false,
+            uncached: false,
+            cpu_access: any_cpu,
+            kind: "gdn_rb_pool".to_string(),
+            bindings,
+        });
+        for (key, members, max_sz) in overflow_rb_groups {
             pooled_vram_bytes += max_sz;
             backings.push(PlannedBackingBuf {
                 key: format!("__pool_{}", key),
@@ -1500,6 +1758,55 @@ pub fn plan_shared_slot_aliasing_with_scratch(
                 bindings: members.iter().map(|s| (s.name.clone(), 0)).collect(),
             });
         }
+    } else if !overflow_s_slots.is_empty() || !overflow_rb_groups.is_empty() {
+        // Greedy partial-scratch overflow: pack remaining decode-only `_rb_` into ONE contiguous dedicated pool!
+        let mut cursor = 0usize;
+        let mut bindings: Vec<(String, usize)> = Vec::new();
+        let mut any_cpu = false;
+        let mut dev = String::new();
+        for s in &overflow_s_slots {
+            if dev.is_empty() {
+                dev = s.device.clone();
+            }
+            cursor = (cursor + 4095) & !4095;
+            bindings.push((s.name.clone(), cursor));
+            cursor += s.size_bytes;
+            any_cpu |= s.cpu_access;
+        }
+        for (_key, members, max_sz) in &overflow_rb_groups {
+            if dev.is_empty() {
+                dev = members[0].device.clone();
+            }
+            cursor = (cursor + 4095) & !4095;
+            for s in members {
+                bindings.push((s.name.clone(), cursor));
+                any_cpu |= s.cpu_access;
+            }
+            cursor += *max_sz;
+        }
+        // Since `!prefill_touches_rb`, prefill NEVER touches `_rb_`, and decode NEVER touches `io_df_aux_prefill*`:
+        // if `io_df_aux_prefill*` fits inside this dedicated decode-only overflow pool, alias it at offset 0!
+        let max_pf_aux = pf_aux_slots.iter().map(|s| s.size_bytes).max().unwrap_or(0);
+        let pf_aux_sum: usize = pf_aux_slots.iter().map(|s| s.size_bytes).sum();
+        if !prefill_touches_rb && !pf_aux_slots.is_empty() && cursor >= max_pf_aux {
+            for s in &pf_aux_slots {
+                bindings.push((s.name.clone(), 0));
+            }
+            aux_reclaimed_bytes += pf_aux_sum;
+            pf_aux_slots.clear();
+        }
+        let alloc_sz = cursor.max(4096);
+        pooled_vram_bytes += alloc_sz;
+        backings.push(PlannedBackingBuf {
+            key: "__pool_gdn_rb_overflow".to_string(),
+            device: dev,
+            size_bytes: alloc_sz,
+            host: false,
+            uncached: false,
+            cpu_access: any_cpu,
+            kind: "gdn_rb_pool".to_string(),
+            bindings,
+        });
     }
 
     if !pf_aux_slots.is_empty() {
@@ -1792,20 +2099,99 @@ impl Qwen4RustEngine {
                 plan.added_vram_bytes as f64 / (1024.0 * 1024.0),
             );
         }
-        let gguf = GgufModel::open(gguf_path)?;
-        let tokenizer = Qwen4Tokenizer::from_gguf(gguf_path)?;
+        let is_exl3 = gguf_path.is_dir()
+            || em.weight_format.as_deref() == Some("exl3_safetensors");
+        let weights = ModelWeights::open_auto(gguf_path, is_exl3, 16)?;
+        let tokenizer = if is_exl3 {
+            Qwen4Tokenizer::from_hf_dir(gguf_path)?
+        } else {
+            Qwen4Tokenizer::from_gguf(gguf_path)?
+        };
 
-        let ple_cache = if gguf.tensors.contains_key("per_layer_token_embd.weight") {
-            Some(PlePreadCache::from_gguf(&gguf, ple_cache_mb)?)
+        // Only preload CPU Exl3TokenEmbedTable when the exported graph expects an FP16 embed input slot
+        // (standard `v12-exl3` runs `rdna3_exl3_embed_k6_256` directly on GPU from AMD:0:host GTT -> 0 CPU RAM!).
+        let needs_cpu_embed = em.shared_slots.iter().any(|s| {
+            s.name == "io_input_embeds"
+                || s.name == "io_token_embeds"
+                || s.name == "io_emb"
+                || s.name.ends_with("_embeds")
+        });
+        let exl3_embed = if needs_cpu_embed {
+            if let Some((store, _)) = weights.as_exl3() {
+                let ekey = em
+                    .embed_key
+                    .as_deref()
+                    .unwrap_or("model.language_model.embed_tokens");
+                let tr_key = format!("{}.trellis", ekey);
+                if store.tensors.contains_key(&tr_key) {
+                    Some(Exl3TokenEmbedTable::open_from_store(store, ekey, true)?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
             None
         };
-        let moe_cache = if em.moe_banks.is_empty() && gguf.tensors.contains_key("blk.0.ffn_gate_exps.weight") {
-            let mut mcfg = ExclusiveCacheConfig::default();
-            if em.n_layers > 0 && em.n_layers <= 40 {
-                mcfg.num_layers = em.n_layers;
+
+        let ple_cache = if is_exl3 {
+            let ple_fname = em
+                .ple
+                .as_ref()
+                .and_then(|p| p.file.as_deref())
+                .unwrap_or("ngram_embedding.safetensors");
+            let ple_path = {
+                let p = if Path::new(ple_fname).is_absolute() {
+                    PathBuf::from(ple_fname)
+                } else {
+                    gguf_path.join(ple_fname)
+                };
+                if p.is_file() {
+                    p
+                } else if let Some(abs_p) = em.ple.as_ref().and_then(|ps| ps.path.as_deref()) {
+                    PathBuf::from(abs_p)
+                } else {
+                    p
+                }
+            };
+            if ple_path.is_file() {
+                let c = PlePreadCache::from_exl3_ngram(&ple_path, ple_cache_mb)?;
+                if let Some(ref mut pspec) = em.ple {
+                    if pspec.multipliers.is_empty() {
+                        pspec.multipliers = c.exl3_layer_multipliers.clone();
+                    }
+                    if pspec.vocab_sizes.is_empty() {
+                        pspec.vocab_sizes = c.exl3_head_vocab_sizes.clone();
+                    }
+                    if pspec.row_bytes == 0 {
+                        pspec.row_bytes = c.row_bytes;
+                    }
+                }
+                Some(c)
+            } else {
+                None
             }
-            Some(ExclusiveMoECache::from_gguf(&gguf, mcfg)?)
+        } else if let Some((gguf, _)) = weights.as_gguf() {
+            if gguf.tensors.contains_key("per_layer_token_embd.weight") {
+                Some(PlePreadCache::from_gguf(gguf, ple_cache_mb)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let moe_cache = if let Some((gguf, _)) = weights.as_gguf() {
+            if em.moe_banks.is_empty() && gguf.tensors.contains_key("blk.0.ffn_gate_exps.weight") {
+                let mut mcfg = ExclusiveCacheConfig::default();
+                if em.n_layers > 0 && em.n_layers <= 40 {
+                    mcfg.num_layers = em.n_layers;
+                }
+                Some(ExclusiveMoECache::from_gguf(gguf, mcfg)?)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -1929,8 +2315,7 @@ impl Qwen4RustEngine {
 
         if !em.moe_banks.is_empty() {
             let t_moe = Instant::now();
-            let loader = ParallelGgufLoader::new(&gguf, 16)?;
-            let mut jobs: Vec<(PathBuf, u64, usize, *mut u8, bool)> = Vec::new();
+            let mut gguf_jobs: Vec<(PathBuf, u64, usize, *mut u8, bool)> = Vec::new();
             let mut sm_vram_per_layer: Vec<Vec<i32>> = vec![vec![-1i32; em.n_experts]; em.n_layers];
             let mut sm_ram_per_layer: Vec<Vec<i32>> = vec![vec![-1i32; em.n_experts]; em.n_layers];
             let mut vram_owner: Vec<Vec<(usize, usize)>> = Vec::with_capacity(em.moe_banks.len());
@@ -1938,6 +2323,7 @@ impl Qwen4RustEngine {
             let mut max_3proj_bytes = 0usize;
             let mut total_vram_assigned = 0usize;
             let mut total_ram_assigned = 0usize;
+            let mut exl3_loaded_bytes = 0usize;
 
             for bank in &em.moe_banks {
                 let bank_3proj: usize = bank.projs.iter().map(|p| p.expert_bytes).sum();
@@ -1950,6 +2336,13 @@ impl Qwen4RustEngine {
                 let extra_v = bank.n_vram_slots % n_l;
                 let mut vram_cursor = 0usize;
                 let mut ram_cursor = 0usize;
+                let bank_is_exl3 = weights.is_exl3()
+                    || bank.source_format.as_deref() == Some("exl3_packed_proj");
+                let mut exl3_jobs: Vec<MoeExpertLoadJob> = if bank_is_exl3 {
+                    Vec::with_capacity(bank.layer_ids.len() * em.n_experts)
+                } else {
+                    Vec::new()
+                };
 
                 for (li, &layer_id) in bank.layer_ids.iter().enumerate() {
                     let v_quota = base_v + usize::from(li < extra_v);
@@ -1975,42 +2368,103 @@ impl Qwen4RustEngine {
                             sm_vram_per_layer[layer_id][eid] = vs;
                             sm_ram_per_layer[layer_id][eid] = rs;
                         }
-                        for proj in &bank.projs {
-                            let tname = format!("blk.{}.ffn_{}_exps.weight", layer_id, proj.name);
-                            let tinfo = gguf.tensors.get(&tname).ok_or_else(|| {
-                                format!("missing GGUF tensor {} for MoE bank {}", tname, bank.group_id)
-                            })?;
-                            let eb = proj.expert_bytes;
-                            let src_off = tinfo.abs_file_offset + (eid as u64) * (eb as u64);
-                            if vs >= 0 {
-                                if let Some(vb) = shared_slots.get(&proj.vram_slot) {
-                                    let vptr = vb.cpu_ptr.ok_or_else(|| format!("{} not CPU-mapped", proj.vram_slot))?;
-                                    let dst_off = (vs as usize) * eb;
-                                    if dst_off + eb <= vb.size {
-                                        jobs.push((tinfo.shard_path.clone(), src_off, eb, unsafe { vptr.add(dst_off) }, true));
+                        if bank_is_exl3 {
+                            let mut proj_dsts = Vec::with_capacity(bank.projs.len());
+                            for proj in &bank.projs {
+                                let eb = proj.expert_bytes;
+                                if vs >= 0 {
+                                    if let Some(vb) = shared_slots.get(&proj.vram_slot) {
+                                        let vptr = vb.cpu_ptr.ok_or_else(|| format!("{} not CPU-mapped", proj.vram_slot))?;
+                                        let dst_off = (vs as usize) * eb;
+                                        if dst_off + eb <= vb.size {
+                                            proj_dsts.push((unsafe { vptr.add(dst_off) }, eb, true));
+                                        }
+                                    }
+                                } else if rs >= 0 {
+                                    if let Some(rb) = shared_slots.get(&proj.ram_slot) {
+                                        let rptr = rb.cpu_ptr.ok_or_else(|| format!("{} not CPU-mapped", proj.ram_slot))?;
+                                        let dst_off = (rs as usize) * eb;
+                                        if dst_off + eb <= rb.size {
+                                            proj_dsts.push((unsafe { rptr.add(dst_off) }, eb, false));
+                                        }
                                     }
                                 }
-                            } else if rs >= 0 {
-                                if let Some(rb) = shared_slots.get(&proj.ram_slot) {
-                                    let rptr = rb.cpu_ptr.ok_or_else(|| format!("{} not CPU-mapped", proj.ram_slot))?;
-                                    let dst_off = (rs as usize) * eb;
-                                    if dst_off + eb <= rb.size {
-                                        jobs.push((tinfo.shard_path.clone(), src_off, eb, unsafe { rptr.add(dst_off) }, false));
+                            }
+                            if proj_dsts.len() == bank.projs.len() {
+                                exl3_jobs.push(MoeExpertLoadJob {
+                                    layer: layer_id,
+                                    eid,
+                                    proj_dsts,
+                                });
+                            }
+                        } else {
+                            let (gguf, _) = weights.as_gguf().ok_or_else(|| {
+                                "GGUF MoE bank requires GGUF weights".to_string()
+                            })?;
+                            for proj in &bank.projs {
+                                let tname = format!("blk.{}.ffn_{}_exps.weight", layer_id, proj.name);
+                                let tinfo = gguf.tensors.get(&tname).ok_or_else(|| {
+                                    format!("missing GGUF tensor {} for MoE bank {}", tname, bank.group_id)
+                                })?;
+                                let eb = proj.expert_bytes;
+                                let src_off = tinfo.abs_file_offset + (eid as u64) * (eb as u64);
+                                if vs >= 0 {
+                                    if let Some(vb) = shared_slots.get(&proj.vram_slot) {
+                                        let vptr = vb.cpu_ptr.ok_or_else(|| format!("{} not CPU-mapped", proj.vram_slot))?;
+                                        let dst_off = (vs as usize) * eb;
+                                        if dst_off + eb <= vb.size {
+                                            gguf_jobs.push((tinfo.shard_path.clone(), src_off, eb, unsafe { vptr.add(dst_off) }, true));
+                                        }
+                                    }
+                                } else if rs >= 0 {
+                                    if let Some(rb) = shared_slots.get(&proj.ram_slot) {
+                                        let rptr = rb.cpu_ptr.ok_or_else(|| format!("{} not CPU-mapped", proj.ram_slot))?;
+                                        let dst_off = (rs as usize) * eb;
+                                        if dst_off + eb <= rb.size {
+                                            gguf_jobs.push((tinfo.shard_path.clone(), src_off, eb, unsafe { rptr.add(dst_off) }, false));
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
+                if !exl3_jobs.is_empty() {
+                    let (store, exl3_ldr) = weights.as_exl3().ok_or_else(|| {
+                        "EXL3 MoE bank requires EXL3 safetensors weights".to_string()
+                    })?;
+                    let tmpl = bank
+                        .tensor_prefix
+                        .as_deref()
+                        .unwrap_or("model.language_model.layers.{L}.mlp.experts.{E}");
+                    let proj_names: Vec<String> = bank
+                        .projs
+                        .iter()
+                        .map(|p| p.hf_proj.clone().unwrap_or_else(|| p.name.clone()))
+                        .collect();
+                    exl3_loaded_bytes += unsafe {
+                        exl3_ldr.load_moe_experts_packed_proj(store, tmpl, &proj_names, &exl3_jobs)?
+                    };
+                }
                 vram_owner.push(v_own);
                 ram_owner.push(r_own);
             }
 
-            if !jobs.is_empty() {
-                let loaded = loader.load_jobs(&jobs)?;
+            if !gguf_jobs.is_empty() {
+                let (_, loader) = weights.as_gguf().unwrap();
+                let loaded = loader.load_jobs(&gguf_jobs)?;
                 eprintln!(
-                    "[qwen4-rs engine] Parallel-loaded {:.2} GiB into {} MoE banks ({} VRAM XOR {} RAM experts) in {:.2}s!",
+                    "[qwen4-rs engine] Parallel-loaded {:.2} GiB into {} GGUF MoE banks ({} VRAM XOR {} RAM experts) in {:.2}s!",
                     loaded as f64 / (1024.0 * 1024.0 * 1024.0),
+                    em.moe_banks.len(),
+                    total_vram_assigned,
+                    total_ram_assigned,
+                    t_moe.elapsed().as_secs_f64(),
+                );
+            } else if exl3_loaded_bytes > 0 {
+                eprintln!(
+                    "[qwen4-rs engine] Coalesced 1-pread/expert loaded {:.2} GiB into {} EXL3 MoE bank(s) ({} VRAM XOR {} RAM experts) in {:.2}s!",
+                    exl3_loaded_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                     em.moe_banks.len(),
                     total_vram_assigned,
                     total_ram_assigned,
@@ -2068,7 +2522,7 @@ impl Qwen4RustEngine {
             ));
         } else if let Some(ref mc) = moe_cache {
             if has_single_moe_banks {
-                let loader = ParallelGgufLoader::new(&gguf, 16)?;
+                let (_, loader) = weights.as_gguf().ok_or_else(|| "legacy MoE requires GGUF".to_string())?;
                 let mut jobs: Vec<(PathBuf, u64, usize, *mut u8, bool)> = Vec::new();
                 for pi in 0..3 {
                     let vname = format!("moe_vram_bank_{}", pi);
@@ -2142,10 +2596,10 @@ impl Qwen4RustEngine {
                         pool: &mut SharedGraphMemory|
          -> Result<Option<AotGraphRunner>, String> {
             match rel {
-                Some(r) => Ok(Some(AotGraphRunner::load_with_pool(
+                Some(r) => Ok(Some(AotGraphRunner::load_with_pool_and_weights(
                     rt,
                     &engine_dir.join(r),
-                    Some(&gguf),
+                    Some(&weights),
                     Some(&ext_vas),
                     Some(pool),
                     base_off,
@@ -2263,19 +2717,19 @@ impl Qwen4RustEngine {
             k_keys.sort_unstable();
             for kv in k_keys {
                 let spec = &em.k_bundles[&kv];
-                let d_run = AotGraphRunner::load_with_pool(
+                let d_run = AotGraphRunner::load_with_pool_and_weights(
                     &mut rt,
                     &engine_dir.join(&spec.draft_dir),
-                    Some(&gguf),
+                    Some(&weights),
                     Some(&ext_vas),
                     Some(&mut shared_pool),
                     SCRATCH_OFF_DRAFT,
                 )?;
                 let dg_run = load_opt(&spec.draft_greedy_dir, SCRATCH_OFF_DRAFT, &mut rt, &mut shared_pool)?;
-                let v_run = AotGraphRunner::load_with_pool(
+                let v_run = AotGraphRunner::load_with_pool_and_weights(
                     &mut rt,
                     &engine_dir.join(&spec.verify_dir),
-                    Some(&gguf),
+                    Some(&weights),
                     Some(&ext_vas),
                     Some(&mut shared_pool),
                     SCRATCH_OFF_MAIN,
@@ -2289,10 +2743,10 @@ impl Qwen4RustEngine {
                 rkeys.sort_unstable();
                 for nk in rkeys {
                     let rel = &spec.rewind_dirs[&nk];
-                    let rr = AotGraphRunner::load_with_pool(
+                    let rr = AotGraphRunner::load_with_pool_and_weights(
                         &mut rt,
                         &engine_dir.join(rel),
-                        Some(&gguf),
+                        Some(&weights),
                         Some(&ext_vas),
                         Some(&mut shared_pool),
                         SCRATCH_OFF_REWIND,
@@ -2319,10 +2773,10 @@ impl Qwen4RustEngine {
             dkeys.sort_unstable();
             for sl in dkeys {
                 let rel = &em.draft_dirs[&sl];
-                let runner = AotGraphRunner::load_with_pool(
+                let runner = AotGraphRunner::load_with_pool_and_weights(
                     &mut rt,
                     &engine_dir.join(rel),
-                    Some(&gguf),
+                    Some(&weights),
                     Some(&ext_vas),
                     Some(&mut shared_pool),
                     SCRATCH_OFF_DRAFT,
@@ -2330,20 +2784,20 @@ impl Qwen4RustEngine {
                 draft_runners.insert(sl, runner);
             }
             if !draft_runners.contains_key(&1) {
-                let runner = AotGraphRunner::load_with_pool(
+                let runner = AotGraphRunner::load_with_pool_and_weights(
                     &mut rt,
                     &engine_dir.join(&em.draft_dir),
-                    Some(&gguf),
+                    Some(&weights),
                     Some(&ext_vas),
                     Some(&mut shared_pool),
                     SCRATCH_OFF_DRAFT,
                 )?;
                 draft_runners.insert(1, runner);
             }
-            verify_runner = Some(AotGraphRunner::load_with_pool(
+            verify_runner = Some(AotGraphRunner::load_with_pool_and_weights(
                 &mut rt,
                 &engine_dir.join(&em.verify_dir),
-                Some(&gguf),
+                Some(&weights),
                 Some(&ext_vas),
                 Some(&mut shared_pool),
                 SCRATCH_OFF_MAIN,
@@ -2352,10 +2806,10 @@ impl Qwen4RustEngine {
             rkeys.sort_unstable();
             for nk in rkeys {
                 let rel = &em.rewind_dirs[&nk];
-                let runner = AotGraphRunner::load_with_pool(
+                let runner = AotGraphRunner::load_with_pool_and_weights(
                     &mut rt,
                     &engine_dir.join(rel),
-                    Some(&gguf),
+                    Some(&weights),
                     Some(&ext_vas),
                     Some(&mut shared_pool),
                     SCRATCH_OFF_REWIND,
@@ -2405,10 +2859,12 @@ impl Qwen4RustEngine {
         Ok(Self {
             em,
             rt,
-            gguf,
+            weights,
+            exl3_embed,
             tokenizer,
             ple_cache,
             moe_cache,
+            moe_worker: if multi_moe.is_some() { Some(MoESwapWorker::new()) } else { None },
             multi_moe,
             shared_slots,
             _shared_pool: shared_pool,
@@ -2433,13 +2889,56 @@ impl Qwen4RustEngine {
         })
     }
 
-    fn write_i32_slot(&mut self, slot_name: &str, vals: &[i32]) -> Result<(), String> {
-        let Some(buf) = self.shared_slots.get_mut(slot_name) else {
+    /// Decode token IDs via CPU `Exl3TokenEmbedTable` into a target FP16 embedding slot (zero-padded).
+    pub fn stage_exl3_token_embeds(&mut self, embed_slot_name: &str, tokens: &[i32]) -> Result<(), String> {
+        let Some(ref et) = self.exl3_embed else {
             return Ok(());
         };
-        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let n = bytes.len().min(buf.size);
-        buf.write_bytes(0, &bytes[..n])
+        let Some(buf) = self.shared_slots.get_mut(embed_slot_name) else {
+            return Ok(());
+        };
+        let ds = buf.slice_mut()?;
+        let row_bytes = et.hidden_size * 2;
+        let max_toks = ds.len() / row_bytes;
+        let n_toks = tokens.len().min(max_toks);
+        let used = n_toks * row_bytes;
+        if n_toks > 0 {
+            et.decode_tokens_f16(&tokens[..n_toks], &mut ds[..used])?;
+        }
+        if used < ds.len() {
+            ds[used..].fill(0);
+        }
+        Ok(())
+    }
+
+    fn maybe_stage_exl3_embeds_for_token_slot(&mut self, slot_name: &str, vals: &[i32]) -> Result<(), String> {
+        if self.exl3_embed.is_none() || !slot_name.contains("token") {
+            return Ok(());
+        }
+        let candidates = [
+            slot_name.replace("_tokens", "_embeds"),
+            slot_name.replace("io_tokens", "io_input_embeds"),
+            slot_name.replace("io_tokens", "io_token_embeds"),
+            "io_input_embeds".to_string(),
+            "io_token_embeds".to_string(),
+            "io_emb".to_string(),
+        ];
+        for cand in &candidates {
+            if cand != slot_name && self.shared_slots.contains_key(cand) {
+                self.stage_exl3_token_embeds(cand, vals)?;
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_i32_slot(&mut self, slot_name: &str, vals: &[i32]) -> Result<(), String> {
+        if let Some(buf) = self.shared_slots.get_mut(slot_name) {
+            let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let n = bytes.len().min(buf.size);
+            buf.write_bytes(0, &bytes[..n])?;
+        }
+        self.maybe_stage_exl3_embeds_for_token_slot(slot_name, vals)
     }
 
     fn write_u32_slot(&mut self, slot_name: &str, vals: &[u32]) -> Result<(), String> {
@@ -2461,19 +2960,18 @@ impl Qwen4RustEngine {
     }
 
     fn write_i32_slot_padded(&mut self, slot_name: &str, vals: &[i32]) -> Result<(), String> {
-        let Some(buf) = self.shared_slots.get_mut(slot_name) else {
-            return Ok(());
-        };
-        let dst = buf.slice_mut()?;
-        dst.fill(0);
-        for (i, &v) in vals.iter().enumerate() {
-            let off = i * 4;
-            if off + 4 > dst.len() {
-                break;
+        if let Some(buf) = self.shared_slots.get_mut(slot_name) {
+            let dst = buf.slice_mut()?;
+            dst.fill(0);
+            for (i, &v) in vals.iter().enumerate() {
+                let off = i * 4;
+                if off + 4 > dst.len() {
+                    break;
+                }
+                dst[off..off + 4].copy_from_slice(&v.to_le_bytes());
             }
-            dst[off..off + 4].copy_from_slice(&v.to_le_bytes());
         }
-        Ok(())
+        self.maybe_stage_exl3_embeds_for_token_slot(slot_name, vals)
     }
 
     fn copy_slot(&mut self, src_name: &str, dst_name: &str, max_bytes: usize, zero_tail: bool) -> Result<(), String> {
@@ -2527,6 +3025,60 @@ impl Qwen4RustEngine {
         Ok(out)
     }
 
+    fn fill_ple_scratch(
+        ple: &mut PlePreadCache,
+        decoded_dtype: Option<&str>,
+        row_ids: &[u64],
+        slot_bytes_hint: usize,
+        ple_scratch: &mut Vec<u8>,
+    ) -> Result<usize, String> {
+        if row_ids.is_empty() {
+            return Ok(0);
+        }
+        if !ple.is_exl3_ngram() {
+            let need_bytes = row_ids.len() * ple.row_bytes;
+            if ple_scratch.len() < need_bytes {
+                ple_scratch.resize(need_bytes, 0);
+            }
+            ple.fetch_rows(row_ids, &mut ple_scratch[..need_bytes])?;
+            return Ok(need_bytes);
+        }
+        // EXL3 ngram PLE: honor explicit `ple.decoded_dtype` ("f32" / "f16" / "raw") from exl3_ple_meta,
+        // falling back to slot byte stride auto-detection!
+        let raw_bytes = row_ids.len() * ple.row_bytes;
+        let f16_bytes = row_ids.len() * 256;
+        let f32_bytes = row_ids.len() * 512;
+        let want_f32 = match decoded_dtype {
+            Some("f32") | Some("float32") => true,
+            Some("f16") | Some("float16") | Some("raw") => false,
+            _ => slot_bytes_hint >= f32_bytes && slot_bytes_hint % 512 == 0 && slot_bytes_hint != raw_bytes,
+        };
+        let want_f16 = match decoded_dtype {
+            Some("f16") | Some("float16") => true,
+            Some("f32") | Some("float32") | Some("raw") => false,
+            _ => !want_f32 && slot_bytes_hint >= f16_bytes && slot_bytes_hint != raw_bytes,
+        };
+        if want_f32 {
+            if ple_scratch.len() < f32_bytes {
+                ple_scratch.resize(f32_bytes, 0);
+            }
+            ple.fetch_rows_decoded_f32_bytes(row_ids, &mut ple_scratch[..f32_bytes])?;
+            Ok(f32_bytes)
+        } else if want_f16 {
+            if ple_scratch.len() < f16_bytes {
+                ple_scratch.resize(f16_bytes, 0);
+            }
+            ple.fetch_rows_decoded_f16(row_ids, &mut ple_scratch[..f16_bytes])?;
+            Ok(f16_bytes)
+        } else {
+            if ple_scratch.len() < raw_bytes {
+                ple_scratch.resize(raw_bytes, 0);
+            }
+            ple.fetch_rows(row_ids, &mut ple_scratch[..raw_bytes])?;
+            Ok(raw_bytes)
+        }
+    }
+
     /// Stage exact bit-for-bit Qwen4 PLE n-gram rows directly into `ple_input_staged_*<tag>*`!
     fn stage_ple_rows(
         &mut self,
@@ -2550,13 +3102,13 @@ impl Qwen4RustEngine {
             start_pos,
             n_toks,
         );
-        let need_bytes = row_ids.len() * ple.row_bytes;
-        if ple_scratch.len() < need_bytes {
-            ple_scratch.resize(need_bytes, 0);
-        }
-        if !row_ids.is_empty() {
-            ple.fetch_rows(&row_ids, &mut ple_scratch[..need_bytes])?;
-        }
+        let slot_hint = self
+            .shared_slots
+            .iter()
+            .find(|(sname, _)| sname.starts_with("ple_input_staged_") && sname.contains(slot_tag))
+            .map(|(_, b)| b.size)
+            .unwrap_or(0);
+        let need_bytes = Self::fill_ple_scratch(ple, ple_cfg.decoded_dtype.as_deref(), &row_ids, slot_hint, ple_scratch)?;
         for (sname, buf) in self.shared_slots.iter_mut() {
             if sname.starts_with("ple_input_staged_") && sname.contains(slot_tag) {
                 let ds = buf.slice_mut()?;
@@ -2598,13 +3150,11 @@ impl Qwen4RustEngine {
             start_pos,
             n_toks,
         );
-        let need_bytes = row_ids.len() * ple.row_bytes;
-        if ple_scratch.len() < need_bytes {
-            ple_scratch.resize(need_bytes, 0);
-        }
-        if !row_ids.is_empty() {
-            ple.fetch_rows(&row_ids, &mut ple_scratch[..need_bytes])?;
-        }
+        let slot_hint = slot_names
+            .iter()
+            .find_map(|s| self.shared_slots.get(s).map(|b| b.size))
+            .unwrap_or(0);
+        let need_bytes = Self::fill_ple_scratch(ple, ple_cfg.decoded_dtype.as_deref(), &row_ids, slot_hint, ple_scratch)?;
         for sname in slot_names {
             if let Some(buf) = self.shared_slots.get_mut(sname) {
                 let ds = buf.slice_mut()?;
@@ -2644,13 +3194,11 @@ impl Qwen4RustEngine {
             tree_tokens,
             parents,
         );
-        let need_bytes = row_ids.len() * ple.row_bytes;
-        if ple_scratch.len() < need_bytes {
-            ple_scratch.resize(need_bytes, 0);
-        }
-        if !row_ids.is_empty() {
-            ple.fetch_rows(&row_ids, &mut ple_scratch[..need_bytes])?;
-        }
+        let slot_hint = slot_names
+            .iter()
+            .find_map(|s| self.shared_slots.get(s).map(|b| b.size))
+            .unwrap_or(0);
+        let need_bytes = Self::fill_ple_scratch(ple, ple_cfg.decoded_dtype.as_deref(), &row_ids, slot_hint, ple_scratch)?;
         for sname in slot_names {
             if let Some(buf) = self.shared_slots.get_mut(sname) {
                 let ds = buf.slice_mut()?;
@@ -2828,18 +3376,35 @@ impl Qwen4RustEngine {
         let log_prefix = if is_prefill || n_toks > 1 { "moe_prefill_log_" } else { "moe_route_log_" };
 
         let mut layer_routes: Vec<Vec<i32>> = vec![Vec::new(); n_layers];
+        let mut gtt_tmp = [0u8; 512];
         for l in 0..n_layers {
             let sname = format!("{}{}", log_prefix, l);
             if let Some(buf) = self.shared_slots.get_mut(&sname) {
                 let raw = buf.slice_mut()?;
                 let n_i32 = (raw.len() / 4).min(count_per_layer);
+                let n_bytes = n_i32 * 4;
+                if n_bytes == 0 {
+                    continue;
+                }
+                // Bulk read uncached GTT into stack buffer (avoids 2,560 interleaved 4-byte uncached reads/writes!)
                 let mut v = Vec::with_capacity(n_i32);
-                for i in 0..n_i32 {
-                    let off = i * 4;
-                    let eid = i32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
-                    if eid >= 0 {
-                        v.push(eid);
-                        raw[off..off + 4].copy_from_slice(&(-1i32).to_le_bytes());
+                if n_bytes <= gtt_tmp.len() {
+                    gtt_tmp[..n_bytes].copy_from_slice(&raw[..n_bytes]);
+                    raw[..n_bytes].fill(0xFF); // -1i32 == 0xFFFF_FFFF in ONE WC burst!
+                    for chunk in gtt_tmp[..n_bytes].chunks_exact(4) {
+                        let eid = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        if eid >= 0 {
+                            v.push(eid);
+                        }
+                    }
+                } else {
+                    let copy = raw[..n_bytes].to_vec();
+                    raw[..n_bytes].fill(0xFF);
+                    for chunk in copy.chunks_exact(4) {
+                        let eid = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        if eid >= 0 {
+                            v.push(eid);
+                        }
                     }
                 }
                 layer_routes[l] = v;
@@ -2955,6 +3520,182 @@ impl Qwen4RustEngine {
 
         fence(Ordering::SeqCst);
         Ok((n_swaps, t0.elapsed().as_nanos()))
+    }
+
+    /// Ensure any background `MoESwapWorker` job has completed before `verify` reads MoE slots/maps.
+    /// Returns `(n_swaps_completed, exposed_wait_ns, bg_worker_ns)`.
+    fn join_multi_bank_moe(&mut self) -> Result<(usize, u128, u128), String> {
+        if let Some(ref mut w) = self.moe_worker {
+            if w.is_inflight() {
+                return w.join();
+            }
+        }
+        Ok((0, 0, 0))
+    }
+
+    /// True non-blocking MoE update + swap pipeline overlapped with `DFlash-2 draft` AND `PLE`:
+    ///   1. Joins any previous background swap (0.00ms if already done).
+    ///   2. Bulk-drains `moe_prefill_log_*`, updates EMA, submits `AMD:0 SDMA:0` VRAM->staging eviction.
+    ///   3. Commits CPU-side `MultiBankMoECtrl` tables and hands off `SDMA6 wait + ReBAR promote +
+    ///      staging->RAM copy + coherent slot_map flip + fence(SeqCst)` to `MoESwapWorker`!
+    /// Returns ONLY the tiny CPU submission overhead (`~25–45 us`!). Call `join_multi_bank_moe()`
+    /// right before launching the next `verify`!
+    /// Commit in-memory swap tables and hand off `SDMA6 wait + ReBAR promote + staging->RAM +
+    /// coherent slot_map flip + fence(SeqCst)` to `MoESwapWorker` (`~20 us` CPU).
+    fn dispatch_pending_swaps_to_worker(&mut self) -> Result<(usize, u128), String> {
+        let has_pending = self
+            .multi_moe
+            .as_ref()
+            .map(|c| !c.pending_swaps.is_empty())
+            .unwrap_or(false);
+        if !has_pending {
+            return Ok((0, 0));
+        }
+
+        let t_prep = Instant::now();
+        let (pending, stg_ptr, sig_ptr) = {
+            let ctrl = self.multi_moe.as_mut().unwrap();
+            let stg_ptr = ctrl
+                .sdma_staging
+                .as_ref()
+                .and_then(|b| b.cpu_ptr)
+                .ok_or_else(|| "sdma_staging not CPU-mapped".to_string())?;
+            let sig_ptr = ctrl
+                .sdma_sig
+                .as_ref()
+                .and_then(|b| b.cpu_ptr)
+                .ok_or_else(|| "sdma_sig not CPU-mapped".to_string())?;
+            let pending = std::mem::take(&mut ctrl.pending_swaps);
+            (pending, stg_ptr, sig_ptr)
+        };
+
+        let n_sub = pending.len();
+        let mut descs = Vec::with_capacity(n_sub);
+        let ctrl = self.multi_moe.as_mut().unwrap();
+        for (sw, proj_offs) in &pending {
+            let bank = ctrl.banks[sw.bank_idx].clone();
+            let mut projs = Vec::with_capacity(bank.projs.len());
+            for (pi, proj) in bank.projs.iter().enumerate() {
+                let eb = proj.expert_bytes;
+                let stg_off = proj_offs[pi];
+                let rb_ptr = self.shared_slots[&proj.ram_slot]
+                    .cpu_ptr
+                    .ok_or_else(|| format!("{} not CPU-mapped", proj.ram_slot))?;
+                let vb_ptr = self.shared_slots[&proj.vram_slot]
+                    .cpu_ptr
+                    .ok_or_else(|| format!("{} not CPU-mapped", proj.vram_slot))?;
+                projs.push((
+                    unsafe { rb_ptr.add(sw.hot_ram_slot * eb) as usize },
+                    unsafe { vb_ptr.add(sw.vic_vram_slot * eb) as usize },
+                    unsafe { stg_ptr.add(stg_off) as usize },
+                    eb,
+                ));
+            }
+
+            let mut slot_writes = Vec::with_capacity(6);
+            let mut push_sm = |name: String, eid: usize, val: i32| {
+                if let Some(b) = self.shared_slots.get(&name) {
+                    let off = eid * 4;
+                    if off + 4 <= b.size {
+                        if let Some(p) = b.cpu_ptr {
+                            slot_writes.push((unsafe { p.add(off) as usize }, val));
+                        }
+                    }
+                }
+            };
+            push_sm(format!("moe_slot_map_vram_{}", sw.vic_layer), sw.vic_eid, -1);
+            push_sm(format!("moe_slot_map_ram_{}", sw.vic_layer), sw.vic_eid, sw.hot_ram_slot as i32);
+            push_sm(format!("moe_slot_map_ram_rdev_{}", sw.vic_layer), sw.vic_eid, sw.hot_ram_slot as i32);
+            push_sm(format!("moe_slot_map_vram_{}", sw.hot_layer), sw.hot_eid, sw.vic_vram_slot as i32);
+            push_sm(format!("moe_slot_map_ram_{}", sw.hot_layer), sw.hot_eid, -1);
+            push_sm(format!("moe_slot_map_ram_rdev_{}", sw.hot_layer), sw.hot_eid, -1);
+
+            ctrl.commit_in_memory(sw);
+            descs.push(SwapCopyDesc { projs, slot_writes });
+        }
+
+        if let Some(ref mut w) = self.moe_worker {
+            w.submit(MoeSwapJob {
+                sig_ptr: sig_ptr as usize,
+                timeout_ms: 2000,
+                swaps: descs,
+            })?;
+            Ok((n_sub, t_prep.elapsed().as_nanos()))
+        } else {
+            Err("MoESwapWorker missing".to_string())
+        }
+    }
+
+    fn submit_multi_bank_moe_background(
+        &mut self,
+        n_toks: usize,
+        is_prefill: bool,
+        max_promotes: usize,
+        adaptive_decode: bool,
+    ) -> Result<(usize, u128), String> {
+        let (prev_sw, prev_wait, _) = self.join_multi_bank_moe()?;
+        let mns_a = self.submit_multi_bank_moe_async(n_toks, is_prefill, max_promotes, adaptive_decode)?;
+        let (_n_sub, prep_ns) = self.dispatch_pending_swaps_to_worker()?;
+        Ok((prev_sw, prev_wait + mns_a + prep_ns))
+    }
+
+    /// Submit one non-blocking global top-EMA warmup batch (`<= max_batch`) on `AMD:0 SDMA:0` + `MoESwapWorker`!
+    /// Eliminates synchronous `178 ms` post-prefill blocking stalls by hiding warmup swaps behind
+    /// `commit_prefill + project_last + Round-1 draft` AND the first decode rounds' `draft + PLE` shadows!
+    /// Returns `(prev_completed_swaps, newly_submitted_swaps, cpu_submit_ns)`.
+    fn submit_global_warmup_batch_background(&mut self, batch_budget: usize) -> Result<(usize, usize, u128), String> {
+        if self.multi_moe.is_none() || batch_budget == 0 {
+            return Ok((0, 0, 0));
+        }
+        let (prev_sw, prev_wait, _) = self.join_multi_bank_moe()?;
+        let t0 = Instant::now();
+        let (planned, stg_va, stg_size, sig_va) = {
+            let ctrl = self.multi_moe.as_mut().unwrap();
+            let planned = ctrl.plan_global_warmup_swaps(batch_budget);
+            if planned.is_empty() {
+                return Ok((prev_sw, 0, prev_wait + t0.elapsed().as_nanos()));
+            }
+            match (&ctrl.sdma_staging, &ctrl.sdma_sig) {
+                (Some(stg), Some(sig)) => (planned, stg.va, stg.size, sig.va),
+                _ => return Ok((prev_sw, 0, prev_wait + t0.elapsed().as_nanos())),
+            }
+        };
+        let mut sdma = Sdma6Builder::new();
+        let mut pending: Vec<(PlannedBankSwap, Vec<usize>)> = Vec::with_capacity(planned.len());
+        let mut cur_stg_off = 0usize;
+        for sw in planned {
+            let bank = &self.multi_moe.as_ref().unwrap().banks[sw.bank_idx];
+            let mut proj_offs = Vec::with_capacity(bank.projs.len());
+            for proj in &bank.projs {
+                let eb = proj.expert_bytes;
+                if cur_stg_off + eb > stg_size {
+                    return Err(format!("SDMA warmup staging overflow: {} + {} > {}", cur_stg_off, eb, stg_size));
+                }
+                let vb = self
+                    .shared_slots
+                    .get(&proj.vram_slot)
+                    .ok_or_else(|| format!("missing {}", proj.vram_slot))?;
+                let src_va = vb.va + (sw.vic_vram_slot * eb) as u64;
+                sdma.copy_linear(stg_va + cur_stg_off as u64, src_va, eb);
+                proj_offs.push(cur_stg_off);
+                cur_stg_off += eb;
+            }
+            pending.push((sw, proj_offs));
+        }
+        sdma.signal_ex(sig_va, 1, false);
+        {
+            let ctrl = self.multi_moe.as_mut().unwrap();
+            if let Some(ref sig) = ctrl.sdma_sig {
+                sig.write_u64_volatile(0, 0);
+            }
+            ctrl.pending_swaps = pending;
+        }
+        fence(Ordering::Release);
+        let q = self.rt.devices[0].ensure_sdma_queue()?;
+        q.submit_sdma6(&sdma.dwords)?;
+        let sub_ns = t0.elapsed().as_nanos();
+        let (n_sub, prep_ns) = self.dispatch_pending_swaps_to_worker()?;
+        Ok((prev_sw, n_sub, prev_wait + sub_ns + prep_ns))
     }
 
     /// Synchronous convenience wrapper (used at end of prefill).
@@ -3352,8 +4093,20 @@ impl Qwen4RustEngine {
         let has_tail_sparse = self.prefill_tail_sparse_runner.is_some();
         let kv_keep_from = eff_start_pos.max(prompt_len.saturating_sub(self.em.dflash_kv_window));
 
+        let mut profiled_pf_main_once = false;
+        let mut profiled_pf_tail_once = false;
+        let mut profiled_pf_commit_once = false;
+        // Guarantee any prior turn's background MoE swap completed before prefill reads MoE banks!
+        let (sw_pre0, _, _) = self.join_multi_bank_moe()?;
+        moe_swaps += sw_pre0;
+        let mut pending_warmup_budget: usize = 0;
+        let mut pf_chunks = 0usize;
+        let mut pf_gpu_ns = 0u128;
+        let mut pf_commit_ns = 0u128;
+        let mut pf_moe_ns = 0u128;
         let mut p_pos = eff_start_pos;
         while p_pos < prompt_len {
+            pf_chunks += 1;
             let (use_sparse, use_tail, n_toks) = choose_prefill_chunk(
                 p_pos,
                 prompt_len,
@@ -3386,7 +4139,7 @@ impl Qwen4RustEngine {
                 }
             };
 
-            ple_prefill_ns += self.stage_ple_rows_into_slots(
+            let chunk_ple_ns = self.stage_ple_rows_into_slots(
                 &seq,
                 p_pos,
                 n_toks,
@@ -3394,6 +4147,7 @@ impl Qwen4RustEngine {
                 "prefill",
                 &mut ple_scratch,
             )?;
+            ple_prefill_ns += chunk_ple_ns;
 
             // Pipelined single-batch 2-chunk-ahead async NVMe PLE prefetch (0.00ms blocking before GPU prefill!)
             if end < prompt_len {
@@ -3409,30 +4163,95 @@ impl Qwen4RustEngine {
             vars.insert("toks_sp".to_string(), n_toks as i64);
             vars.insert(pf_toks_var, n_toks as i64);
 
-            match (use_sparse, use_tail) {
+            let do_prof_pf = cfg.profile_prefill
+                && if use_tail {
+                    !profiled_pf_tail_once
+                } else {
+                    !profiled_pf_main_once
+                };
+            let chunk_gpu_dur = match (use_sparse, use_tail) {
                 (true, true) => {
                     if let Some(ref mut pr) = self.prefill_tail_sparse_runner {
-                        let _ = pr.execute(&mut self.rt, &vars, timeout)?;
+                        if do_prof_pf {
+                            profiled_pf_tail_once = true;
+                            pr.execute_profiled(&mut self.rt, &vars, timeout, None)?
+                        } else {
+                            pr.execute(&mut self.rt, &vars, timeout)?
+                        }
+                    } else {
+                        Duration::ZERO
                     }
                 }
                 (false, true) => {
                     if let Some(ref mut pr) = self.prefill_tail_runner {
-                        let _ = pr.execute(&mut self.rt, &vars, timeout)?;
+                        if do_prof_pf {
+                            profiled_pf_tail_once = true;
+                            pr.execute_profiled(&mut self.rt, &vars, timeout, None)?
+                        } else {
+                            pr.execute(&mut self.rt, &vars, timeout)?
+                        }
+                    } else {
+                        Duration::ZERO
                     }
                 }
                 (true, false) => {
                     if let Some(ref mut pr) = self.prefill_sparse_runner {
-                        let _ = pr.execute(&mut self.rt, &vars, timeout)?;
+                        if do_prof_pf {
+                            profiled_pf_main_once = true;
+                            pr.execute_profiled(&mut self.rt, &vars, timeout, None)?
+                        } else {
+                            pr.execute(&mut self.rt, &vars, timeout)?
+                        }
+                    } else {
+                        Duration::ZERO
                     }
                 }
                 (false, false) => {
                     if let Some(ref mut pr) = self.prefill_runner {
-                        let _ = pr.execute(&mut self.rt, &vars, timeout)?;
+                        if do_prof_pf {
+                            profiled_pf_main_once = true;
+                            pr.execute_profiled(&mut self.rt, &vars, timeout, None)?
+                        } else {
+                            pr.execute(&mut self.rt, &vars, timeout)?
+                        }
+                    } else {
+                        Duration::ZERO
                     }
+                }
+            };
+            pf_gpu_ns += chunk_gpu_dur.as_nanos();
+
+            // Update MoE EMA immediately after GPU prefill chunk! On the FINAL chunk (`is_last`),
+            // launch the first 16 global top-EMA warmup swaps ASYNCHRONOUSLY on `MoESwapWorker`
+            // BEFORE `commit_prefill + project_last + first_tok + Round-1 draft + PLE` (~6-7 ms free shadow!),
+            // and amortize the remaining warmup budget across the first decode rounds' DFlash draft shadows
+            // (0.00 ms blocking stall in `pp_s` / TTFT; mechanically proven 0 `moe_*` refs in commit_prefill/project_last/draft!).
+            let (sw, mns) = self.step_multi_bank_moe(n_toks, true, 0)?;
+            moe_swaps += sw;
+            let mut chunk_moe_ns = mns;
+            if is_last && cfg.max_moe_swaps_per_step > 0 {
+                let warm_budget = compute_post_prefill_warmup_budget(
+                    eff_start_pos,
+                    new_prefill_tokens,
+                    cfg.max_moe_swaps_per_step,
+                    cfg.adaptive_moe_swaps,
+                );
+                if warm_budget > 0 {
+                    let first_burst = warm_budget.min(16);
+                    let (sw_prev, n_sub, wmns) = self.submit_global_warmup_batch_background(first_burst)?;
+                    moe_swaps += sw_prev;
+                    chunk_moe_ns += wmns;
+                    pending_warmup_budget = if n_sub == 0 {
+                        0
+                    } else {
+                        warm_budget.saturating_sub(n_sub)
+                    };
                 }
             }
 
             // Only commit DFlash-2 sliding-window KV for chunks overlapping the final `dflash_kv_window`!
+            // Runs 100% in parallel with the async warmup burst on `is_last` (zero `moe_*` buffer refs!).
+            let mut chunk_commit_dur = Duration::ZERO;
             if end > kv_keep_from {
                 self.write_i32_slot("io_df_commit_sp", &[p_pos as i32])?;
                 self.write_i32_slot("io_df_commit_nc", &[n_toks as i32])?;
@@ -3451,31 +4270,38 @@ impl Qwen4RustEngine {
                     let mut cvars = HashMap::new();
                     cvars.insert("dflash_pos".to_string(), p_pos as i64);
                     cvars.insert(nc_var, n_toks as i64);
-                    let _ = cp.execute(&mut self.rt, &cvars, timeout)?;
+                    chunk_commit_dur = if cfg.profile_prefill && !profiled_pf_commit_once {
+                        profiled_pf_commit_once = true;
+                        cp.execute_profiled(&mut self.rt, &cvars, timeout, None)?
+                    } else {
+                        cp.execute(&mut self.rt, &cvars, timeout)?
+                    };
+                    pf_commit_ns += chunk_commit_dur.as_nanos();
                 }
             }
-
-            // Update MoE EMA on every prefill chunk (+ global top-EMA warmup batch on final chunk!)
-            let (sw, mns) = self.step_multi_bank_moe(n_toks, true, 0)?;
-            moe_swaps += sw;
-            moe_ns += mns;
-            if is_last && cfg.max_moe_swaps_per_step > 0 {
-                let warm_budget = compute_post_prefill_warmup_budget(
-                    eff_start_pos,
-                    new_prefill_tokens,
-                    cfg.max_moe_swaps_per_step,
-                    cfg.adaptive_moe_swaps,
+            pf_moe_ns += chunk_moe_ns;
+            if cfg.profile_prefill {
+                eprintln!(
+                    "  [qwen4-rs --profile-prefill] chunk #{} [{}..{}, n={}, sparse={}, tail={}]: ple_prefill_ms={:.3}, gpu_prefill_ms={:.3}, commit_prefill_ms={:.3}, moe_prefill_swap_ms={:.3}",
+                    pf_chunks,
+                    p_pos,
+                    end,
+                    n_toks,
+                    use_sparse,
+                    use_tail,
+                    chunk_ple_ns as f64 / 1e6,
+                    chunk_gpu_dur.as_secs_f64() * 1000.0,
+                    chunk_commit_dur.as_secs_f64() * 1000.0,
+                    chunk_moe_ns as f64 / 1e6,
                 );
-                let (wsw, wmns) = self.warmup_multi_bank_moe_global(warm_budget)?;
-                moe_swaps += wsw;
-                moe_ns += wmns;
             }
             p_pos = end;
         }
 
+        let mut pf_proj_ns = 0u128;
         if let Some(ref mut proj) = self.project_last_runner {
             let empty_vars = HashMap::new();
-            let _ = proj.execute(&mut self.rt, &empty_vars, timeout)?;
+            pf_proj_ns = proj.execute(&mut self.rt, &empty_vars, timeout)?.as_nanos();
         }
 
         let first_tok: i32 = if let Some(lbuf) = self.shared_slots.get("io_prefill_logits") {
@@ -3484,6 +4310,20 @@ impl Qwen4RustEngine {
             *seq.last().unwrap()
         };
         let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+        if cfg.profile_prefill {
+            let ple_ms_tot = ple_prefill_ns as f64 / 1e6;
+            let gpu_ms_tot = pf_gpu_ns as f64 / 1e6;
+            let com_ms_tot = pf_commit_ns as f64 / 1e6;
+            let moe_ms_tot = pf_moe_ns as f64 / 1e6;
+            let proj_ms_tot = pf_proj_ns as f64 / 1e6;
+            let other_ms = (prefill_ms - ple_ms_tot - gpu_ms_tot - com_ms_tot - moe_ms_tot - proj_ms_tot).max(0.0);
+            let pp_tps = if prefill_ms > 0.0 { (new_prefill_tokens as f64) * 1000.0 / prefill_ms } else { 0.0 };
+            eprintln!(
+                "[qwen4-rs --profile-prefill] TOTAL new_toks={} chunks={} wall={:.2} ms (PP={:.1} t/s) | ple_prefill_ms={:.2} | gpu_prefill_ms={:.2} | commit_prefill_ms={:.2} | moe_prefill_swap_ms={:.2} | project_last_ms={:.2} | other_ms={:.2}",
+                new_prefill_tokens, pf_chunks, prefill_ms, pp_tps,
+                ple_ms_tot, gpu_ms_tot, com_ms_tot, moe_ms_tot, proj_ms_tot, other_ms,
+            );
+        }
 
         // Trunk & DFlash-2 KV are now 100% exact through `0 .. prompt_len - 1`.
         let mut committed_len = prompt_len;
@@ -3499,6 +4339,8 @@ impl Qwen4RustEngine {
         let mut hit_stop = is_stop(first_u32);
 
         if hit_stop || !keep_after_first || generated.len() >= max_tokens || prompt_len + 1 >= self.em.max_context {
+            let (sw_early, _, _) = self.join_multi_bank_moe()?;
+            moe_swaps += sw_early;
             self.cached_ids = seq[..committed_len].iter().map(|&x| x as u32).collect();
             let text = self.tokenizer.decode(&generated);
             return Ok(GenerateStats {
@@ -3549,18 +4391,31 @@ impl Qwen4RustEngine {
         let eff_k = if cfg.top_k > 0 { cfg.top_k.min(64) } else { 64 };
 
         let mut profiled_once = false;
+        let mut profiled_rewind_once = false;
+        let mut profiled_commit_once = false;
+        let mut profiled_draft_once = false;
         let mut last_verify_ms: Option<f64> = None;
         let mut pld_rounds = 0usize;
         let mut pld_acc = 0usize;
         let mut pld_cooldown = 0usize;
         if cfg.pld_enabled {
+            let want_n = cfg.pld_ngram.max(1);
+            let want_min_n = if cfg.pld_min_ngram > 0 {
+                cfg.pld_min_ngram.clamp(1, want_n)
+            } else {
+                want_n
+            };
             let need_new = self
                 .pld_index
                 .as_ref()
-                .map(|p| p.ngram != cfg.pld_ngram.max(1))
+                .map(|p| {
+                    p.ngram != want_n
+                        || p.min_ngram != want_min_n
+                        || p.confirmed_3gram != cfg.pld_confirmed_3gram
+                })
                 .unwrap_or(true);
             if need_new {
-                self.pld_index = Some(PldIndex::new(cfg.pld_ngram.max(1)));
+                self.pld_index = Some(PldIndex::with_options(want_n, want_min_n, cfg.pld_confirmed_3gram));
             }
             if let Some(ref mut pld) = self.pld_index {
                 pld.reset_to_prefix(eff_start_pos);
@@ -3663,11 +4518,22 @@ impl Qwen4RustEngine {
             Tree(PldBuiltTree),
             Linear(Vec<i32>),
         }
+        let pld_k7_min_mlen = cfg.pld_k7_min_mlen.max(3);
         let pick_pld = |pld_opt: &mut Option<PldIndex>, seq: &[i32], pos_u: usize| -> Option<PldChoice> {
             let pld = pld_opt.as_mut()?;
             pld.sync_before_lookup(seq);
             let mlen = pld.max_match_len(seq);
             if mlen == 0 {
+                // Opt-in high-precision confirmed-3gram fallback (fires ONLY if 2 most recent 3-gram
+                // occurrences agree on the next 2 tokens; self-calibrates K=5 if >=4 agree else K=3!).
+                if pld.confirmed_3gram {
+                    let mk = max_k_for_pos(pos_u);
+                    if let Some((cont, _agreed)) =
+                        pld.lookup_confirmed_3gram_continuation(seq, &avail_pld_ks, mk)
+                    {
+                        return Some(PldChoice::Linear(cont));
+                    }
+                }
                 return None;
             }
             // 1. Multi-Continuation Tree PLD (`--tree-verify` + `--pld`):
@@ -3696,18 +4562,22 @@ impl Qwen4RustEngine {
                     }
                 }
             }
-            // 2. Match-Length-Adaptive Linear PLD: K=7 only for deep >=7 tok matches, K=5 for 5-6 tok matches!
+            // 2. Match-Length-Adaptive Linear PLD with full K=7 jump (`mlen >= 5`) + graceful fallback (`7 -> 5 -> 3`)!
+            //    Never capped by dynamic_k level: uses full `max_k_for_pos(pos_u)`, and never drops a valid
+            //    match just because the most recent hit is within 5..6 tokens of `seq.len()`.
             let mk = max_k_for_pos(pos_u);
-            let k_pref = if mlen >= 7 {
-                avail_pld_ks.iter().copied().find(|&k| k <= mk)
+            let try_ks: Vec<usize> = if mlen >= pld_k7_min_mlen {
+                avail_pld_ks.iter().copied().filter(|&k| k <= mk).collect()
             } else {
-                avail_pld_ks
-                    .iter()
-                    .copied()
-                    .find(|&k| k <= mk && k <= 5)
-                    .or_else(|| avail_pld_ks.iter().copied().find(|&k| k <= mk))
+                let mut v: Vec<usize> = avail_pld_ks.iter().copied().filter(|&k| k <= mk && k <= 5).collect();
+                for &k in &avail_pld_ks {
+                    if k <= mk && k > 5 {
+                        v.push(k);
+                    }
+                }
+                v
             };
-            if let Some(pld_k) = k_pref {
+            for pld_k in try_ks {
                 if let Some(cont) = pld.lookup(seq, pld_k) {
                     return Some(PldChoice::Linear(cont));
                 }
@@ -3742,10 +4612,11 @@ impl Qwen4RustEngine {
                         pending_commit_wait = None;
                     }
                     PldChoice::Linear(cont) => {
-                        let mut pf_seq = Vec::with_capacity(seq.len() + cont.len());
-                        pf_seq.extend_from_slice(&seq);
+                        let h_lo = (pos as usize).saturating_sub(8);
+                        let mut pf_seq = Vec::with_capacity((seq.len() - h_lo) + cont.len());
+                        pf_seq.extend_from_slice(&seq[h_lo..]);
                         pf_seq.extend_from_slice(&cont);
-                        let _ = self.prefetch_ple_rows(&pf_seq, pos as usize, cont.len() + 1);
+                        let _ = self.prefetch_ple_rows(&pf_seq, (pos as usize) - h_lo, cont.len() + 1);
                         draft_k_in_flight = cont.len();
                         pld_in_flight = Some(cont);
                         pld_tree_in_flight = None;
@@ -3957,6 +4828,11 @@ impl Qwen4RustEngine {
                 let eff_t = if greedy { 1e-5f32 } else { cfg.temperature.max(1e-5) };
                 self.write_f32_slot("io_sample_params", &[1.0 / eff_t, eff_k as f32, cfg.top_p])?;
 
+                // Barrier: ensure background MoE swap (overlapped behind draft + PLE) completed before verify_tree!
+                let (sw_j, mns_j, _) = self.join_multi_bank_moe()?;
+                moe_swaps += sw_j;
+                moe_ns += mns_j;
+
                 let mut vvars = HashMap::new();
                 vvars.insert("start_pos".to_string(), pos);
                 vvars.insert("pos".to_string(), pos);
@@ -4059,7 +4935,12 @@ impl Qwen4RustEngine {
                     } else {
                         &mut tb.commit_leaf_runner
                     };
-                    let tr = clr.execute_async(&mut self.rt, &cl_vars)?;
+                    let tr = if cfg.profile_draft && !profiled_rewind_once && rounds >= 3 {
+                        profiled_rewind_once = true;
+                        clr.execute_profiled(&mut self.rt, &cl_vars, timeout, None)?
+                    } else {
+                        clr.execute_async(&mut self.rt, &cl_vars)?
+                    };
                     rewind_ns += tr.as_nanos();
                 }
 
@@ -4072,7 +4953,12 @@ impl Qwen4RustEngine {
                     if let Some(ncv) = cdt.ncommit_var_name() {
                         cvars.insert(ncv.to_string(), n_commit as i64);
                     }
-                    let tc = cdt.execute_async(&mut self.rt, &cvars)?;
+                    let tc = if cfg.profile_draft && !profiled_commit_once && rounds >= 3 {
+                        profiled_commit_once = true;
+                        cdt.execute_profiled(&mut self.rt, &cvars, timeout, None)?
+                    } else {
+                        cdt.execute_async(&mut self.rt, &cvars)?
+                    };
                     draft_ns += tc.as_nanos();
                 }
 
@@ -4110,10 +4996,11 @@ impl Qwen4RustEngine {
                                 pending_commit_wait = Some((true, t_sz));
                             }
                             PldChoice::Linear(cont) => {
-                                let mut pf_seq = Vec::with_capacity(seq.len() + cont.len());
-                                pf_seq.extend_from_slice(&seq);
+                                let h_lo = (pos as usize).saturating_sub(8);
+                                let mut pf_seq = Vec::with_capacity((seq.len() - h_lo) + cont.len());
+                                pf_seq.extend_from_slice(&seq[h_lo..]);
                                 pf_seq.extend_from_slice(&cont);
-                                let _ = self.prefetch_ple_rows(&pf_seq, pos as usize, cont.len() + 1);
+                                let _ = self.prefetch_ple_rows(&pf_seq, (pos as usize) - h_lo, cont.len() + 1);
                                 draft_k_in_flight = cont.len();
                                 pld_in_flight = Some(cont);
                                 pld_tree_in_flight = None;
@@ -4140,12 +5027,25 @@ impl Qwen4RustEngine {
                             let next_u_slot = self.tree_bundles[&next_t].u_slot.clone();
                             self.write_f32_slot("io_df_temp", &[eff_t])?;
                             self.write_f32_slot(&next_u_slot, &u_tree)?;
-                            let td = self
-                                .tree_bundles
-                                .get_mut(&next_t)
-                                .unwrap()
-                                .draft_tree_runner
-                                .execute_async(&mut self.rt, &next_dvars)?;
+                            let do_prof_dt = cfg.profile_draft && !profiled_draft_once && rounds >= 3;
+                            if do_prof_dt {
+                                let cdt = &mut self.tree_bundles.get_mut(&t_sz).unwrap().commit_decode_tree_runner;
+                                cdt.wait_complete(&mut self.rt, timeout)?;
+                                profiled_draft_once = true;
+                            }
+                            let td = if do_prof_dt {
+                                self.tree_bundles
+                                    .get_mut(&next_t)
+                                    .unwrap()
+                                    .draft_tree_runner
+                                    .execute_profiled(&mut self.rt, &next_dvars, timeout, None)?
+                            } else {
+                                self.tree_bundles
+                                    .get_mut(&next_t)
+                                    .unwrap()
+                                    .draft_tree_runner
+                                    .execute_async(&mut self.rt, &next_dvars)?
+                            };
                             draft_ns += td.as_nanos();
                             draft_tree_t_in_flight = Some(next_t);
                             draft_used_greedy = false;
@@ -4189,12 +5089,20 @@ impl Qwen4RustEngine {
                     }
                     let skip_pld_swaps = next_is_pld
                         && cfg.adaptive_moe_swaps
-                        && self.multi_moe.as_ref().and_then(|c| c.ema_decode_hr).unwrap_or(0.0) >= 0.75;
+                        && self.multi_moe.as_ref().and_then(|c| c.ema_decode_hr).unwrap_or(0.0) >= 0.55;
                     let step_swaps = if skip_pld_swaps { 0 } else { cfg.max_moe_swaps_per_step };
-                    let mns_a = self.submit_multi_bank_moe_async(t_sz, false, step_swaps, cfg.adaptive_moe_swaps)?;
-                    let (sw_fin, mns_b) = self.finish_multi_bank_moe()?;
-                    moe_swaps += sw_fin;
-                    moe_ns += mns_a + mns_b;
+                    if pending_warmup_budget > 0 && !next_is_pld && step_swaps > 0 {
+                        let (sw_prev, mns_drain) = self.submit_multi_bank_moe_background(t_sz, false, 0, false)?;
+                        let (sw_prev2, n_sub, mns_w) =
+                            self.submit_global_warmup_batch_background(pending_warmup_budget.min(6))?;
+                        moe_swaps += sw_prev + sw_prev2;
+                        moe_ns += mns_drain + mns_w;
+                        pending_warmup_budget = if n_sub == 0 { 0 } else { pending_warmup_budget.saturating_sub(n_sub) };
+                    } else {
+                        let (sw_prev, mns_sub) = self.submit_multi_bank_moe_background(t_sz, false, step_swaps, cfg.adaptive_moe_swaps)?;
+                        moe_swaps += sw_prev;
+                        moe_ns += mns_sub;
+                    }
                 } else {
                     {
                         let tb = self.tree_bundles.get_mut(&t_sz).unwrap();
@@ -4213,6 +5121,9 @@ impl Qwen4RustEngine {
                         cdt.wait_complete(&mut self.rt, timeout)?;
                         draft_ns += t_cw.elapsed().as_nanos();
                     }
+                    let (sw_prev, mns_j, _) = self.join_multi_bank_moe()?;
+                    moe_swaps += sw_prev;
+                    moe_ns += mns_j;
                     let mns_a = self.submit_multi_bank_moe_async(t_sz, false, cfg.max_moe_swaps_per_step, cfg.adaptive_moe_swaps)?;
                     let (sw_end, mns_b) = self.finish_multi_bank_moe()?;
                     moe_swaps += sw_end;
@@ -4373,18 +5284,25 @@ impl Qwen4RustEngine {
             verify_in.push(anchor);
             verify_in.extend_from_slice(draft_ids);
 
-            let mut verify_seq = Vec::with_capacity(seq.len() + k_cur);
-            verify_seq.extend_from_slice(&seq);
+            // Slice only the tiny trailing history window needed by n-gram PLE (avoids cloning 100 KB `seq` every round!)
+            let ple_hist_lo = pos_u.saturating_sub(8);
+            let mut verify_seq = Vec::with_capacity((seq.len() - ple_hist_lo) + k_cur);
+            verify_seq.extend_from_slice(&seq[ple_hist_lo..]);
             verify_seq.extend_from_slice(draft_ids);
             ple_ns += self.stage_ple_rows_into_slots(
                 &verify_seq,
-                pos_u,
+                pos_u - ple_hist_lo,
                 k_cur + 1,
                 &ver_ple_slots,
                 "verify",
                 &mut ple_scratch,
             )?;
             self.write_i32_slot(&ver_in_slot, &verify_in)?;
+
+            // Barrier: ensure background MoE swap (overlapped behind draft + PLE) completed before verify!
+            let (sw_j, mns_j, _) = self.join_multi_bank_moe()?;
+            moe_swaps += sw_j;
+            moe_ns += mns_j;
 
             let mut vvars = HashMap::new();
             vvars.insert("start_pos".to_string(), pos);
@@ -4498,9 +5416,16 @@ impl Qwen4RustEngine {
                     .and_then(|kb| kb.rewind_runners.get_mut(&n_commit))
                 {
                     let empty_vars = HashMap::new();
-                    let tr = rew.execute_async(&mut self.rt, &empty_vars)?;
-                    rewind_ns += tr.as_nanos();
-                    true
+                    if cfg.profile_draft && !profiled_rewind_once && rounds >= 3 {
+                        profiled_rewind_once = true;
+                        let tr = rew.execute_profiled(&mut self.rt, &empty_vars, timeout, None)?;
+                        rewind_ns += tr.as_nanos();
+                        false
+                    } else {
+                        let tr = rew.execute_async(&mut self.rt, &empty_vars)?;
+                        rewind_ns += tr.as_nanos();
+                        true
+                    }
                 } else {
                     false
                 }
@@ -4522,9 +5447,16 @@ impl Qwen4RustEngine {
                 let mut cvars = HashMap::new();
                 cvars.insert("dflash_pos".to_string(), prev_pos);
                 cvars.insert(nc_var, n_commit as i64);
-                let tc = cd.execute_async(&mut self.rt, &cvars)?;
-                draft_ns += tc.as_nanos();
-                true
+                if cfg.profile_draft && !profiled_commit_once && rounds >= 3 {
+                    profiled_commit_once = true;
+                    let tc = cd.execute_profiled(&mut self.rt, &cvars, timeout, None)?;
+                    draft_ns += tc.as_nanos();
+                    false
+                } else {
+                    let tc = cd.execute_async(&mut self.rt, &cvars)?;
+                    draft_ns += tc.as_nanos();
+                    true
+                }
             } else {
                 false
             };
@@ -4566,10 +5498,11 @@ impl Qwen4RustEngine {
                             pending_commit_wait = if launched_commit { Some((false, k_cur)) } else { None };
                         }
                         PldChoice::Linear(cont) => {
-                            let mut pf_seq = Vec::with_capacity(seq.len() + cont.len());
-                            pf_seq.extend_from_slice(&seq);
+                            let h_lo = (pos as usize).saturating_sub(8);
+                            let mut pf_seq = Vec::with_capacity((seq.len() - h_lo) + cont.len());
+                            pf_seq.extend_from_slice(&seq[h_lo..]);
                             pf_seq.extend_from_slice(&cont);
-                            let _ = self.prefetch_ple_rows(&pf_seq, pos as usize, cont.len() + 1);
+                            let _ = self.prefetch_ple_rows(&pf_seq, (pos as usize) - h_lo, cont.len() + 1);
                             draft_k_in_flight = cont.len();
                             pld_in_flight = Some(cont);
                             pld_tree_in_flight = None;
@@ -4614,15 +5547,42 @@ impl Qwen4RustEngine {
                     DecodeMode::Linear(next_k) => {
                         draft_k_in_flight = next_k;
                         let (ref next_u_slot, _, _, next_has_dg) = draft_io_by_k[&draft_k_in_flight];
+                        let do_prof_draft = cfg.profile_draft && !profiled_draft_once && rounds >= 3;
+                        if do_prof_draft {
+                            // Drain any in-flight rewind/commit_decode so draft_runner timestamps are 100% isolated!
+                            if launched_rewind {
+                                if let Some(rew) = self
+                                    .k_bundles
+                                    .get_mut(&k_cur)
+                                    .and_then(|kb| kb.rewind_runners.get_mut(&n_commit))
+                                {
+                                    rew.wait_complete(&mut self.rt, timeout)?;
+                                }
+                            }
+                            if launched_commit {
+                                if let Some(cd) = self
+                                    .k_bundles
+                                    .get_mut(&k_cur)
+                                    .and_then(|kb| kb.commit_decode_runner.as_mut())
+                                {
+                                    cd.wait_complete(&mut self.rt, timeout)?;
+                                }
+                            }
+                            profiled_draft_once = true;
+                        }
                         if greedy && next_has_dg {
-                            let td = self
+                            let dgr = self
                                 .k_bundles
                                 .get_mut(&draft_k_in_flight)
                                 .unwrap()
                                 .draft_greedy_runner
                                 .as_mut()
-                                .unwrap()
-                                .execute_async(&mut self.rt, &next_dvars)?;
+                                .unwrap();
+                            let td = if do_prof_draft {
+                                dgr.execute_profiled(&mut self.rt, &next_dvars, timeout, None)?
+                            } else {
+                                dgr.execute_async(&mut self.rt, &next_dvars)?
+                            };
                             draft_ns += td.as_nanos();
                             draft_used_greedy = true;
                         } else {
@@ -4630,12 +5590,12 @@ impl Qwen4RustEngine {
                             let u_draft: Vec<f32> = (0..draft_k_in_flight).map(|_| rng.next_u24_f64() as f32).collect();
                             self.write_f32_slot("io_df_temp", &[eff_t])?;
                             self.write_f32_slot(next_u_slot, &u_draft)?;
-                            let td = self
-                                .k_bundles
-                                .get_mut(&draft_k_in_flight)
-                                .unwrap()
-                                .draft_runner
-                                .execute_async(&mut self.rt, &next_dvars)?;
+                            let dr = &mut self.k_bundles.get_mut(&draft_k_in_flight).unwrap().draft_runner;
+                            let td = if do_prof_draft {
+                                dr.execute_profiled(&mut self.rt, &next_dvars, timeout, None)?
+                            } else {
+                                dr.execute_async(&mut self.rt, &next_dvars)?
+                            };
                             draft_ns += td.as_nanos();
                             draft_used_greedy = false;
                         }
@@ -4655,12 +5615,20 @@ impl Qwen4RustEngine {
                 }
                 let skip_pld_swaps = next_is_pld
                     && cfg.adaptive_moe_swaps
-                    && self.multi_moe.as_ref().and_then(|c| c.ema_decode_hr).unwrap_or(0.0) >= 0.75;
+                    && self.multi_moe.as_ref().and_then(|c| c.ema_decode_hr).unwrap_or(0.0) >= 0.55;
                 let step_swaps = if skip_pld_swaps { 0 } else { cfg.max_moe_swaps_per_step };
-                let mns_a = self.submit_multi_bank_moe_async(k_cur + 1, false, step_swaps, cfg.adaptive_moe_swaps)?;
-                let (sw_fin, mns_b) = self.finish_multi_bank_moe()?;
-                moe_swaps += sw_fin;
-                moe_ns += mns_a + mns_b;
+                if pending_warmup_budget > 0 && !next_is_pld && step_swaps > 0 {
+                    let (sw_prev, mns_drain) = self.submit_multi_bank_moe_background(k_cur + 1, false, 0, false)?;
+                    let (sw_prev2, n_sub, mns_w) =
+                        self.submit_global_warmup_batch_background(pending_warmup_budget.min(6))?;
+                    moe_swaps += sw_prev + sw_prev2;
+                    moe_ns += mns_drain + mns_w;
+                    pending_warmup_budget = if n_sub == 0 { 0 } else { pending_warmup_budget.saturating_sub(n_sub) };
+                } else {
+                    let (sw_prev, mns_sub) = self.submit_multi_bank_moe_background(k_cur + 1, false, step_swaps, cfg.adaptive_moe_swaps)?;
+                    moe_swaps += sw_prev;
+                    moe_ns += mns_sub;
+                }
             } else {
                 // Final round: wait synchronously for rewind + commit_decode so KV/GDN/PLE/DFlash are 100% committed!
                 if launched_rewind {
@@ -4685,6 +5653,9 @@ impl Qwen4RustEngine {
                         draft_ns += t_cw.elapsed().as_nanos();
                     }
                 }
+                let (sw_prev, mns_j, _) = self.join_multi_bank_moe()?;
+                moe_swaps += sw_prev;
+                moe_ns += mns_j;
                 let mns_a = self.submit_multi_bank_moe_async(k_cur + 1, false, cfg.max_moe_swaps_per_step, cfg.adaptive_moe_swaps)?;
                 let (sw_end, mns_b) = self.finish_multi_bank_moe()?;
                 moe_swaps += sw_end;
@@ -4692,6 +5663,10 @@ impl Qwen4RustEngine {
                 break;
             }
         }
+        // Guarantee no background MoE swap can ever outlive a turn!
+        let (sw_rem, mns_rem, _) = self.join_multi_bank_moe()?;
+        moe_swaps += sw_rem;
+        moe_ns += mns_rem;
 
         // Save exact committed prefix for seamless multi-turn reuse on the next request!
         self.cached_ids = seq[..committed_len].iter().map(|&x| x as u32).collect();
@@ -5471,14 +6446,16 @@ pub fn inspect_engine_bundle(engine_dir: &Path) -> Result<(), String> {
         }
         let shared_refs = m.buffers.iter().filter(|b| b.runtime_slot.is_some()).count();
         let gguf_refs = m.buffers.iter().filter(|b| b.gguf_binding.is_some()).count();
+        let st_refs = m.buffers.iter().filter(|b| b.safetensors_binding.is_some()).count();
         let file_refs = m.buffers.iter().filter(|b| b.file_binding.is_some()).count();
         let fp16_refs = m
             .buffers
             .iter()
             .filter(|b| b.gguf_binding.as_ref().map(|g| g.realize_fp16).unwrap_or(false))
             .count();
+        let st_tag = if st_refs > 0 { format!(", {} st", st_refs) } else { String::new() };
         println!(
-            "  [{:10}] {} ({} disp, {} hsaco, {} sh, {} GGUF [{} fp16], {} fb): PM4={} dw (sh_sh={}, sk_acq={}, vclock=-{}w/-{}s/-{}mb)",
+            "  [{:10}] {} ({} disp, {} hsaco, {} sh, {} GGUF [{} fp16]{}, {} fb): PM4={} dw (sh_sh={}, sk_acq={}, vclock=-{}w/-{}s/-{}mb)",
             label,
             m.name,
             pm4.stats.dispatches,
@@ -5486,6 +6463,7 @@ pub fn inspect_engine_bundle(engine_dir: &Path) -> Result<(), String> {
             shared_refs,
             gguf_refs,
             fp16_refs,
+            st_tag,
             file_refs,
             pm4.dwords.len(),
             pm4.stats.shadowed_sh_writes,
@@ -5577,7 +6555,11 @@ mod tests {
             projs: vec![MoeBankProjSpec {
                 idx: 0, name: "gate".to_string(), ggml_type: 18, expert_bytes: 1024,
                 vram_slot: "v0".to_string(), ram_slot: "r0".to_string(),
+                exl3_k: None, hf_proj: None,
             }],
+            source_format: None,
+            tensor_prefix: None,
+            exl3_k: None,
         };
         // 2 layers × 4 experts: experts 0,1 in VRAM, experts 2,3 in RAM
         let sm_vram = vec![vec![0, 1, -1, -1], vec![2, 3, -1, -1]];
@@ -5977,6 +6959,9 @@ mod tests {
             n_vram_slots: 16,
             n_ram_slots: 48,
             n_spare_ram_slots: 0,
+            source_format: None,
+            tensor_prefix: None,
+            exl3_k: None,
         };
         let mut sm_v = vec![vec![-1i32; 32]; 2];
         let mut sm_r = vec![vec![-1i32; 32]; 2];
@@ -6079,9 +7064,12 @@ mod tests {
         assert!(fb_touch.scratch_amd0_bindings.is_empty());
         assert!((fb_touch.rb_reclaimed_bytes + fb_touch.aux_reclaimed_bytes) as f64 / (1024.0 * 1024.0) >= 38.0);
 
-        let fb_small = plan_shared_slot_aliasing_with_scratch(&em.shared_slots, 32 * 1024 * 1024, scan.decode_max_scratch_amd0, false);
-        assert_eq!(fb_small.rb_scratch_reclaimed_bytes, 0);
-        assert!(fb_small.scratch_amd0_bindings.is_empty());
+        let fb_partial = plan_shared_slot_aliasing_with_scratch(&em.shared_slots, 32 * 1024 * 1024, scan.decode_max_scratch_amd0, false);
+        assert_eq!(fb_partial.rb_scratch_reclaimed_bytes, 20 * 1024 * 1024);
+        assert!(fb_partial.scratch_rb_end <= 32 * 1024 * 1024);
+        let fb_tiny = plan_shared_slot_aliasing_with_scratch(&em.shared_slots, 12 * 1024 * 1024, scan.decode_max_scratch_amd0, false);
+        assert_eq!(fb_tiny.rb_scratch_reclaimed_bytes, 0);
+        assert!(fb_tiny.scratch_amd0_bindings.is_empty());
 
         // 4. Executable .hsaco code slab dedup + private scratch ring sharing checks on v10b
         let code_saved_mb = scan.raw_elf_bytes_amd0.saturating_sub(scan.unique_elf_bytes_amd0) as f64 / (1024.0 * 1024.0);
@@ -6102,4 +7090,292 @@ mod tests {
             scan.unique_elf_count_amd0,
         );
     }
+
+    #[test]
+    fn test_exl3_uniform_single_bank_manifest_and_vram_expansion() {
+        let tmp = std::env::temp_dir().join(format!("qwen4_exl3_em_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let em_path = tmp.join("engine.json");
+        let layers: Vec<String> = (0..40).map(|l| l.to_string()).collect();
+        let em_json = format!(r#"{{
+            "name": "qwen4_v12_exl3_365bpw",
+            "weight_format": "exl3_safetensors",
+            "exl3_dir": "/home/user/models/qwen4-35b-exl3-3.65bpw",
+            "embed_key": "model.language_model.embed_tokens",
+            "drafter": "dflash",
+            "dim": 2048,
+            "n_layers": 40,
+            "n_experts": 256,
+            "k_active": 8,
+            "n_draft": 5,
+            "vocab_size": 248320,
+            "max_context": 32768,
+            "draft_dir": "draft_k5",
+            "verify_dir": "verify_k5",
+            "shared_slots": [
+                {{"name": "moe_vram_bank_0_gate", "kind": "moe_vram_bank", "device": "AMD:0", "size_bytes": 1577164800, "host": false, "uncached": false, "cpu_access": true}},
+                {{"name": "moe_vram_bank_0_up",   "kind": "moe_vram_bank", "device": "AMD:0", "size_bytes": 1577164800, "host": false, "uncached": false, "cpu_access": true}},
+                {{"name": "moe_vram_bank_0_down", "kind": "moe_vram_bank", "device": "AMD:0", "size_bytes": 1577164800, "host": false, "uncached": false, "cpu_access": true}},
+                {{"name": "moe_ram_bank_0_gate",  "kind": "moe_ram_bank",  "device": "AMD:1", "size_bytes": 3172884480, "host": true,  "uncached": false, "cpu_access": true}},
+                {{"name": "moe_ram_bank_0_up",    "kind": "moe_ram_bank",  "device": "AMD:1", "size_bytes": 3172884480, "host": true,  "uncached": false, "cpu_access": true}},
+                {{"name": "moe_ram_bank_0_down",  "kind": "moe_ram_bank",  "device": "AMD:1", "size_bytes": 3172884480, "host": true,  "uncached": false, "cpu_access": true}}
+            ],
+            "moe_banks": [
+                {{
+                    "group_id": 0,
+                    "layer_ids": [{}],
+                    "n_vram_slots": 3400,
+                    "n_ram_slots": 6840,
+                    "n_spare_ram_slots": 0,
+                    "vram_device": "AMD:0",
+                    "ram_device": "AMD:1",
+                    "source_format": "exl3_packed_proj",
+                    "exl3_k": 3.5,
+                    "tensor_prefix": "model.language_model.layers.{{L}}.mlp.experts.{{E}}",
+                    "projs": [
+                        {{"idx": 0, "name": "gate", "hf_proj": "gate_proj", "exl3_k": 3.5, "ggml_type": 1007, "expert_bytes": 463872, "vram_slot": "moe_vram_bank_0_gate", "ram_slot": "moe_ram_bank_0_gate"}},
+                        {{"idx": 1, "name": "up",   "hf_proj": "up_proj",   "exl3_k": 3.5, "ggml_type": 1007, "expert_bytes": 463872, "vram_slot": "moe_vram_bank_0_up",   "ram_slot": "moe_ram_bank_0_up"}},
+                        {{"idx": 2, "name": "down", "hf_proj": "down_proj", "exl3_k": 3.5, "ggml_type": 1007, "expert_bytes": 463872, "vram_slot": "moe_vram_bank_0_down", "ram_slot": "moe_ram_bank_0_down"}}
+                    ]
+                }}
+            ],
+            "ple": {{
+                "format": "exl3_ngram_trellis",
+                "file": "ngram_embedding.safetensors",
+                "row_bytes": 130,
+                "decoded_dtype": "f32",
+                "decoded_row_bytes": 512,
+                "layers": [1],
+                "multipliers": [23703573157769, 20109073645365, 8052911324071],
+                "vocab_sizes": [10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189, 10000223, 10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339],
+                "pad": 248044,
+                "cut_at_pad": true
+            }}
+        }}"#, layers.join(","));
+        std::fs::write(&em_path, em_json).unwrap();
+
+        let mut em = EngineManifest::load(&em_path).unwrap();
+        assert_eq!(em.weight_format.as_deref(), Some("exl3_safetensors"));
+        assert_eq!(em.moe_banks.len(), 1);
+        assert_eq!(em.moe_banks[0].layer_ids.len(), 40);
+        assert_eq!(em.moe_banks[0].source_format.as_deref(), Some("exl3_packed_proj"));
+        assert_eq!(em.ple.as_ref().unwrap().format.as_deref(), Some("exl3_ngram_trellis"));
+        assert_eq!(em.ple.as_ref().unwrap().row_bytes, 130);
+        assert_eq!(em.ple.as_ref().unwrap().decoded_dtype.as_deref(), Some("f32"));
+        assert_eq!(em.ple.as_ref().unwrap().decoded_row_bytes, Some(512));
+        assert_eq!(em.moe_banks[0].exl3_k, Some(3.5));
+        assert_eq!(em.moe_banks[0].projs[0].hf_proj.as_deref(), Some("gate_proj"));
+        assert_eq!(em.exl3_dir.as_deref(), Some("/home/user/models/qwen4-35b-exl3-3.65bpw"));
+
+        // Verify --vram-extra-mb 128 cleanly expands the 1 uniform EXL3 bank (+96 experts = +127.4 MiB!)
+        let plan = expand_moe_banks_vram(&mut em, 128).unwrap();
+        assert!(plan.total_added_slots >= 90 && plan.total_added_slots <= 97, "added={}", plan.total_added_slots);
+        assert_eq!(em.moe_banks[0].n_vram_slots + em.moe_banks[0].n_ram_slots, 10240);
+        let vg = em.shared_slots.iter().find(|s| s.name == "moe_vram_bank_0_gate").unwrap();
+        let rg = em.shared_slots.iter().find(|s| s.name == "moe_ram_bank_0_gate").unwrap();
+        assert_eq!(vg.size_bytes, em.moe_banks[0].n_vram_slots * 463872);
+        assert_eq!(rg.size_bytes, em.moe_banks[0].n_ram_slots * 463872);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+
+    #[test]
+    fn test_greedy_partial_rb_in_scratch_reclaims_60mb_on_tight_v12_exl3_arena() {
+        // Reproduce exact v12-exl3-3.65bpw geometry:
+        //   scratch_arena_amd0 = 86.63 MiB, decode_max = 22.28 MiB -> rb_base = 24.00 MiB (62.63 MiB window!)
+        //   30 × 2.00 MiB gdn_rb_saved_S_{0..29} (60.00 MiB) + 30 × 640 KiB pooled k3/k5/k7 rb_groups (18.75 MiB)
+        //   + 2 × io_df_aux_prefill (10.00 MiB + 2.50 MiB = 12.50 MiB)
+        let mib = 1024 * 1024usize;
+        let mut slots: Vec<SharedSlotSpec> = Vec::new();
+        for l in 0..30 {
+            slots.push(SharedSlotSpec {
+                name: format!("gdn_rb_saved_S_{}", l),
+                kind: "gdn_state".into(),
+                device: "AMD:0".into(),
+                size_bytes: 2 * mib,
+                host: false,
+                uncached: false,
+                cpu_access: false,
+            });
+            for k in [3usize, 5, 7] {
+                slots.push(SharedSlotSpec {
+                    name: format!("gdn_rb_k{}_saved_win_{}", k, l),
+                    kind: "gdn_state".into(),
+                    device: "AMD:0".into(),
+                    size_bytes: 640 * 1024,
+                    host: false,
+                    uncached: false,
+                    cpu_access: false,
+                });
+            }
+        }
+        slots.push(SharedSlotSpec {
+            name: "io_df_aux_prefill".into(),
+            kind: "io_hidden".into(),
+            device: "AMD:0".into(),
+            size_bytes: 10 * mib,
+            host: false,
+            uncached: false,
+            cpu_access: false,
+        });
+        slots.push(SharedSlotSpec {
+            name: "io_df_aux_prefill_tail".into(),
+            kind: "io_hidden".into(),
+            device: "AMD:0".into(),
+            size_bytes: 2560 * 1024,
+            host: false,
+            uncached: false,
+            cpu_access: false,
+        });
+
+        let scratch_sz = (86.63 * (mib as f64)) as usize;
+        let decode_max = (22.28 * (mib as f64)) as usize;
+        let plan = plan_shared_slot_aliasing_with_scratch(&slots, scratch_sz, decode_max, false);
+
+        // Must place ALL 30 gdn_rb_saved_S_{0..29} (60.00 MiB) + 4 more 640 KiB rb_groups (+2.50 MiB) into [24.00..86.50 MiB]!
+        assert_eq!(plan.scratch_rb_base, 24 * mib);
+        assert!(plan.scratch_rb_end <= scratch_sz, "overflowed scratch arena!");
+        assert!(
+            plan.rb_scratch_reclaimed_bytes >= 60 * mib,
+            "expected >= 60 MiB in scratch, got {:.2} MiB",
+            plan.rb_scratch_reclaimed_bytes as f64 / mib as f64
+        );
+        for l in 0..30 {
+            let sname = format!("gdn_rb_saved_S_{}", l);
+            assert!(
+                plan.scratch_amd0_bindings.iter().any(|(n, _)| n == &sname),
+                "missing {} in scratch bindings",
+                sname
+            );
+        }
+        // Remaining ~16.25 MiB overflow pool also aliases 10.0 MiB io_df_aux_prefill -> ZERO aux regression!
+        assert_eq!(plan.aux_reclaimed_bytes, 10 * mib + 2560 * 1024);
+        assert!(
+            plan.pooled_vram_bytes <= 17 * mib,
+            "expected <= 17 MiB dedicated overflow VRAM, got {:.2} MiB",
+            plan.pooled_vram_bytes as f64 / mib as f64
+        );
+        // Safety invariant: if prefill_touches_rb == true, ZERO scratch bindings!
+        let safe_plan = plan_shared_slot_aliasing_with_scratch(&slots, scratch_sz, decode_max, true);
+        assert!(safe_plan.scratch_amd0_bindings.is_empty());
+        assert_eq!(safe_plan.rb_scratch_reclaimed_bytes, 0);
+
+        // If real v12-exl3-3.65bpw bundle is on disk, verify greedy packing against its exact manifests too!
+        let v12_dir = Path::new("/home/user/qwen4-aot-40L-df2-32k-v12-exl3");
+        if v12_dir.join("engine.json").is_file() {
+            let em = EngineManifest::load(&v12_dir.join("engine.json")).unwrap();
+            let scan = scan_engine_vram_layout(v12_dir, &em);
+            let scr0 = scan.max_scratch_by_dev.get(&0).copied().unwrap_or(0);
+            let p12 = plan_shared_slot_aliasing_with_scratch(
+                &em.shared_slots,
+                scr0,
+                scan.decode_max_scratch_amd0,
+                scan.prefill_touches_rb,
+            );
+            assert!(
+                p12.rb_scratch_reclaimed_bytes >= 60 * mib,
+                "v12-exl3 expected >= 60 MiB rb_in_scratch, got {:.2} MiB",
+                p12.rb_scratch_reclaimed_bytes as f64 / mib as f64
+            );
+            eprintln!(
+                "[GREEDY RB-IN-SCRATCH OK] v12-exl3: rb_in_scratch={:.2} MiB @ +{:.2}..{:.2} MiB (arena={:.2} MiB, decode_max={:.2} MiB) | rb_pool={:.2} MiB | aux_pool={:.2} MiB | TOTAL={:.2} MiB!",
+                p12.rb_scratch_reclaimed_bytes as f64 / mib as f64,
+                p12.scratch_rb_base as f64 / mib as f64,
+                p12.scratch_rb_end as f64 / mib as f64,
+                scr0 as f64 / mib as f64,
+                scan.decode_max_scratch_amd0 as f64 / mib as f64,
+                p12.rb_reclaimed_bytes as f64 / mib as f64,
+                p12.aux_reclaimed_bytes as f64 / mib as f64,
+                (p12.rb_reclaimed_bytes + p12.rb_scratch_reclaimed_bytes + p12.aux_reclaimed_bytes) as f64 / mib as f64,
+            );
+        }
+    }
+
+
+    #[test]
+    fn test_moe_swap_worker_overlap_and_hazard_free_draft_manifests() {
+        let mut worker = MoESwapWorker::new();
+        let mut vram = vec![0x11u8; 4096];
+        let mut ram = vec![0x22u8; 4096];
+        let stg = vec![0x11u8; 4096];
+        let mut sm_vram = [0i32, -1i32];
+        let mut sm_ram = [-1i32, 0i32];
+        let sig = Box::new(std::sync::atomic::AtomicU64::new(0));
+        let sig_ptr = (&*sig as *const std::sync::atomic::AtomicU64) as usize;
+
+        let job = MoeSwapJob {
+            sig_ptr,
+            timeout_ms: 1000,
+            swaps: vec![SwapCopyDesc {
+                projs: vec![(ram.as_mut_ptr() as usize, vram.as_mut_ptr() as usize, stg.as_ptr() as usize, 4096)],
+                slot_writes: vec![
+                    (&mut sm_vram[0] as *mut i32 as usize, -1),
+                    (&mut sm_ram[0] as *mut i32 as usize, 0),
+                    (&mut sm_vram[1] as *mut i32 as usize, 0),
+                    (&mut sm_ram[1] as *mut i32 as usize, -1),
+                ],
+            }],
+        };
+        worker.submit(job).unwrap();
+        assert!(worker.is_inflight());
+        sig.store(1, Ordering::Release);
+        let (n_sw, _wait_ns, _bg_ns) = worker.join().unwrap();
+        assert_eq!(n_sw, 1);
+        assert!(!worker.is_inflight());
+        assert!(vram.iter().all(|&b| b == 0x22), "hot expert must be promoted into VRAM");
+        assert!(ram.iter().all(|&b| b == 0x11), "evicted victim must be written back to RAM");
+        assert_eq!(sm_vram, [-1, 0]);
+        assert_eq!(sm_ram, [0, -1]);
+
+        // Mechanical hazard-freedom proof on REAL GGUF v10b & EXL3 v13-hp3 bundles:
+        for bdir_str in [
+            "/home/user/qwen4-aot-40L-df2-32k-vram-v10b",
+            "/home/user/qwen4-aot-40L-df2-32k-v13-exl3-hp3",
+        ] {
+            let bdir = Path::new(bdir_str);
+            if !bdir.join("engine.json").is_file() {
+                continue;
+            }
+            let em = EngineManifest::load(&bdir.join("engine.json")).unwrap();
+            let mut non_verify_dirs: Vec<String> = Vec::new();
+            for kb in em.k_bundles.values() {
+                non_verify_dirs.push(kb.draft_dir.clone());
+                if let Some(ref r) = kb.draft_greedy_dir { non_verify_dirs.push(r.clone()); }
+                if let Some(ref r) = kb.commit_decode_dir { non_verify_dirs.push(r.clone()); }
+                for r in kb.rewind_dirs.values() { non_verify_dirs.push(r.clone()); }
+            }
+            for opt in [
+                &em.commit_prefill_dir, &em.commit_prefill_sparse_dir, &em.commit_prefill_tail_dir, &em.project_last_dir,
+                &em.draft_tree_dir, &em.commit_leaf_dir, &em.commit_leaf_sparse_dir, &em.commit_decode_tree_dir,
+                &em.draft_tree_t6_dir, &em.commit_leaf_t6_dir, &em.commit_leaf_sparse_t6_dir, &em.commit_decode_tree_t6_dir,
+                &em.draft_tree_t4_dir, &em.commit_leaf_t4_dir, &em.commit_leaf_sparse_t4_dir, &em.commit_decode_tree_t4_dir,
+            ] {
+                if let Some(r) = opt { non_verify_dirs.push(r.clone()); }
+            }
+            non_verify_dirs.sort();
+            non_verify_dirs.dedup();
+            let mut checked = 0usize;
+            for rel in &non_verify_dirs {
+                let mp = bdir.join(rel).join("manifest.json");
+                if !mp.is_file() {
+                    continue;
+                }
+                let m = Manifest::load(&mp).unwrap();
+                for b in &m.buffers {
+                    if let Some(ref rs) = b.runtime_slot {
+                        assert!(
+                            !rs.name.starts_with("moe_"),
+                            "HAZARD: non-verify graph '{}' touches MoE slot '{}'!",
+                            rel, rs.name
+                        );
+                    }
+                }
+                checked += 1;
+            }
+            assert!(checked > 0);
+            eprintln!("[MOE-OVERLAP HAZARD PROOF OK] {}: verified {} non-verify graphs touch ZERO moe_* slots!", bdir_str, checked);
+        }
+    }
+
 }

@@ -324,17 +324,18 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {_threads}))) {_kna
       float a00 = 0.0f, a01 = 0.0f, a10 = 0.0f, a11 = 0.0f;
       #pragma unroll
       for (int i = 0; i < 4; i++) {{
-        h2_t x00 = lp0[2*i], x01 = lp0[2*i+1], x10 = lp1[2*i], x11 = lp1[2*i+1];
         unsigned int u0 = w0.q[i] ^ 0x80808080u;
         unsigned int p00 = __builtin_amdgcn_perm(0x64006400u, u0, 0x05010500u);
         unsigned int p01 = __builtin_amdgcn_perm(0x64006400u, u0, 0x05030502u);
-        a00 = fdot2_u32(p00, x00, a00); a01 = fdot2_u32(p00, x10, a01);
-        a00 = fdot2_u32(p01, x01, a00); a01 = fdot2_u32(p01, x11, a01);
+        h2_t xa = lp0[2*i], xb = lp0[2*i+1];
+        a00 = fdot2_u32(p00, xa, a00); a00 = fdot2_u32(p01, xb, a00);
         unsigned int u1 = w1.q[i] ^ 0x80808080u;
         unsigned int p10 = __builtin_amdgcn_perm(0x64006400u, u1, 0x05010500u);
         unsigned int p11 = __builtin_amdgcn_perm(0x64006400u, u1, 0x05030502u);
-        a10 = fdot2_u32(p10, x00, a10); a11 = fdot2_u32(p10, x10, a11);
-        a10 = fdot2_u32(p11, x01, a10); a11 = fdot2_u32(p11, x11, a11);
+        a10 = fdot2_u32(p10, xa, a10); a10 = fdot2_u32(p11, xb, a10);
+        xa = lp1[2*i]; xb = lp1[2*i+1];
+        a01 = fdot2_u32(p00, xa, a01); a01 = fdot2_u32(p01, xb, a01);
+        a11 = fdot2_u32(p10, xa, a11); a11 = fdot2_u32(p11, xb, a11);
       }}
       float s0 = xsum_lds[tb * 2 + 0][l16], s1 = xsum_lds[tb * 2 + 1][l16];
       float v00 = (a00 - 1152.0f * s0) * dw0, v01 = (a01 - 1152.0f * s1) * dw0;
@@ -404,17 +405,18 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 128))) {_kname}(
       float a00 = 0.0f, a01 = 0.0f, a10 = 0.0f, a11 = 0.0f;
       #pragma unroll
       for (int i = 0; i < 4; i++) {{
-        h2_t x00 = lp0[2*i], x01 = lp0[2*i+1], x10 = lp1[2*i], x11 = lp1[2*i+1];
         unsigned int u0 = w0.q[i] ^ 0x80808080u;
         unsigned int p00 = __builtin_amdgcn_perm(0x64006400u, u0, 0x05010500u);
         unsigned int p01 = __builtin_amdgcn_perm(0x64006400u, u0, 0x05030502u);
-        a00 = fdot2_u32(p00, x00, a00); a01 = fdot2_u32(p00, x10, a01);
-        a00 = fdot2_u32(p01, x01, a00); a01 = fdot2_u32(p01, x11, a01);
+        h2_t xa = lp0[2*i], xb = lp0[2*i+1];
+        a00 = fdot2_u32(p00, xa, a00); a00 = fdot2_u32(p01, xb, a00);
         unsigned int u1 = w1.q[i] ^ 0x80808080u;
         unsigned int p10 = __builtin_amdgcn_perm(0x64006400u, u1, 0x05010500u);
         unsigned int p11 = __builtin_amdgcn_perm(0x64006400u, u1, 0x05030502u);
-        a10 = fdot2_u32(p10, x00, a10); a11 = fdot2_u32(p10, x10, a11);
-        a10 = fdot2_u32(p11, x01, a10); a11 = fdot2_u32(p11, x11, a11);
+        a10 = fdot2_u32(p10, xa, a10); a10 = fdot2_u32(p11, xb, a10);
+        xa = lp1[2*i]; xb = lp1[2*i+1];
+        a01 = fdot2_u32(p00, xa, a01); a01 = fdot2_u32(p01, xb, a01);
+        a11 = fdot2_u32(p10, xa, a11); a11 = fdot2_u32(p11, xb, a11);
       }}
       float s0 = xsum_lds[tb * 2 + 0][l16], s1 = xsum_lds[tb * 2 + 1][l16];
       float v00 = (a00 - 1152.0f * s0) * dw0, v01 = (a01 - 1152.0f * s1) * dw0;
@@ -545,17 +547,18 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 128))) {_kname}(
       float a00 = 0.0f, a01 = 0.0f, a10 = 0.0f, a11 = 0.0f;
       #pragma unroll
       for (int i = 0; i < 4; i++) {{
-        h2_t x00 = lp0[2*i], x01 = lp0[2*i+1], x10 = lp1[2*i], x11 = lp1[2*i+1];
         unsigned int u0 = w0.q[i] ^ 0x80808080u;
         unsigned int p00 = __builtin_amdgcn_perm(0x64006400u, u0, 0x05010500u);
         unsigned int p01 = __builtin_amdgcn_perm(0x64006400u, u0, 0x05030502u);
-        a00 = fdot2_u32(p00, x00, a00); a01 = fdot2_u32(p00, x10, a01);
-        a00 = fdot2_u32(p01, x01, a00); a01 = fdot2_u32(p01, x11, a01);
+        h2_t xa = lp0[2*i], xb = lp0[2*i+1];
+        a00 = fdot2_u32(p00, xa, a00); a00 = fdot2_u32(p01, xb, a00);
         unsigned int u1 = w1.q[i] ^ 0x80808080u;
         unsigned int p10 = __builtin_amdgcn_perm(0x64006400u, u1, 0x05010500u);
         unsigned int p11 = __builtin_amdgcn_perm(0x64006400u, u1, 0x05030502u);
-        a10 = fdot2_u32(p10, x00, a10); a11 = fdot2_u32(p10, x10, a11);
-        a10 = fdot2_u32(p11, x01, a10); a11 = fdot2_u32(p11, x11, a11);
+        a10 = fdot2_u32(p10, xa, a10); a10 = fdot2_u32(p11, xb, a10);
+        xa = lp1[2*i]; xb = lp1[2*i+1];
+        a01 = fdot2_u32(p00, xa, a01); a01 = fdot2_u32(p01, xb, a01);
+        a11 = fdot2_u32(p10, xa, a11); a11 = fdot2_u32(p11, xb, a11);
       }}
       float s0 = xsum_lds[tb * 2 + 0][lane], s1 = xsum_lds[tb * 2 + 1][lane];
       float v00 = (a00 - 1152.0f * s0) * dw0, v01 = (a01 - 1152.0f * s1) * dw0;
@@ -600,13 +603,14 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 128))) {_kname}(
       _n_wg = (out_features + _r - 1) // _r
       _kname = f"rdna3_q80_f16_w{_w}_c1_r{_r}_p2_o{out_features}_i{in_features}_{sfx}"
       _p2_body = q8_helpers + f"""
-GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 256))) {_kname}(
+GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 256))) __attribute__((amdgpu_waves_per_eu(16, 16))) {_kname}(
     float* __restrict__ out, const unsigned char* __restrict__ W, {x_ptr_t} __restrict__ x) {{
   SHARED_MEM float smem[8 * 8 * 4];
+  SHARED_MEM float xsum_lds[4][256];
   int gidx0 = (int)__ockl_get_group_id(0), lane = (int)__ockl_get_local_id(0), w_id = WAVE_UNIFORM((int)__ockl_get_local_id(1));
   int row_base = gidx0 * 8, smem_base = w_id * 32;
   int lg = w_id * 32 + lane, blk = lg >> 1, h16 = lg & 1, elem = blk * 32 + h16 * 16;
-  h2_t xh[4][8]; float xsum[4];
+  h2_t xh[4][8];
   #pragma unroll
   for (int t = 0; t < 4; t++) {{
     {x_ptr_t} xp = x + t * {eff_x_stride} + elem;
@@ -616,34 +620,49 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 256))) {_kname}(
       {load_x16}
       s = fdot2_u32(0x3c003c00u, xh[t][2*i], fdot2_u32(0x3c003c00u, xh[t][2*i+1], s));
     }}
-    xsum[t] = s; SCHED_BARRIER();
+    xsum_lds[t][lg] = s; SCHED_BARRIER();
   }}
   unsigned int d_voff = (unsigned int)(blk * 34), q_voff = d_voff + 2u + (unsigned int)(h16 * 16);
+  #define P2_COMP_ROW(QR, R_IDX) do {{ \\
+    float dw = (float)(__builtin_bit_cast(half, (QR).d_bits)); \\
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f; \\
+    _Pragma("unroll") \\
+    for (int i = 0; i < 4; i++) {{ \\
+      unsigned int u = (QR).q[i] ^ 0x80808080u; \\
+      unsigned int p0 = __builtin_amdgcn_perm(0x64006400u, u, 0x05010500u); \\
+      unsigned int p1 = __builtin_amdgcn_perm(0x64006400u, u, 0x05030502u); \\
+      a0 = fdot2_u32(p0, xh[0][2*i], a0); a1 = fdot2_u32(p0, xh[1][2*i], a1); \\
+      a2 = fdot2_u32(p0, xh[2][2*i], a2); a3 = fdot2_u32(p0, xh[3][2*i], a3); \\
+      a0 = fdot2_u32(p1, xh[0][2*i+1], a0); a1 = fdot2_u32(p1, xh[1][2*i+1], a1); \\
+      a2 = fdot2_u32(p1, xh[2][2*i+1], a2); a3 = fdot2_u32(p1, xh[3][2*i+1], a3); \\
+    }} \\
+    float bias = -1152.0f * dw; \\
+    a0 = a0 * dw + bias * xsum_lds[0][lg]; a1 = a1 * dw + bias * xsum_lds[1][lg]; \\
+    a2 = a2 * dw + bias * xsum_lds[2][lg]; a3 = a3 * dw + bias * xsum_lds[3][lg]; \\
+    wave32_sum4(a0, a1, a2, a3); \\
+    if (lane == 0) *((float4*)(&smem[smem_base + (R_IDX) * 4])) = (float4){{a0, a1, a2, a3}}; \\
+  }} while (0)
   int r0 = row_base < {out_features} ? row_base : ({out_features} - 1);
-  int r1 = (row_base + 1) < {out_features} ? (row_base + 1) : ({out_features} - 1);
-  Q8Half16 cur0 = q8h16_load(W + (size_t)r0 * {row_bytes}u, q_voff, d_voff);
-  Q8Half16 cur1 = q8h16_load(W + (size_t)r1 * {row_bytes}u, q_voff, d_voff);
+  Q8Half16 b0 = q8h16_load(W + (size_t)r0 * {row_bytes}u, q_voff, d_voff);
   #pragma nounroll
-  for (int rp = 0; rp < 4; rp++) {{
-    Q8Half16 nxt0, nxt1;
-    if (rp + 1 < 4) {{
-      int rn0 = (row_base + rp*2 + 2) < {out_features} ? (row_base + rp*2 + 2) : ({out_features} - 1);
-      int rn1 = (row_base + rp*2 + 3) < {out_features} ? (row_base + rp*2 + 3) : ({out_features} - 1);
-      nxt0 = q8h16_load(W + (size_t)rn0 * {row_bytes}u, q_voff, d_voff);
-      nxt1 = q8h16_load(W + (size_t)rn1 * {row_bytes}u, q_voff, d_voff);
-    }}
-    {{
-      float acc[4]; q8h16_computeT(cur0, xh, xsum, acc);
-      wave32_sum4(acc[0], acc[1], acc[2], acc[3]);
-      if (lane == 0) *((float4*)(&smem[smem_base + (rp*2) * 4])) = (float4){{acc[0], acc[1], acc[2], acc[3]}};
-    }}
-    {{
-      float acc[4]; q8h16_computeT(cur1, xh, xsum, acc);
-      wave32_sum4(acc[0], acc[1], acc[2], acc[3]);
-      if (lane == 0) *((float4*)(&smem[smem_base + (rp*2 + 1) * 4])) = (float4){{acc[0], acc[1], acc[2], acc[3]}};
-    }}
-    cur0 = nxt0; cur1 = nxt1;
+  for (int rr = 0; rr < 6; rr += 2) {{
+    int rn1 = (row_base + rr + 1) < {out_features} ? (row_base + rr + 1) : ({out_features} - 1);
+    Q8Half16 b1 = q8h16_load(W + (size_t)rn1 * {row_bytes}u, q_voff, d_voff);
+    SCHED_BARRIER();
+    P2_COMP_ROW(b0, rr);
+    int rn2 = (row_base + rr + 2) < {out_features} ? (row_base + rr + 2) : ({out_features} - 1);
+    b0 = q8h16_load(W + (size_t)rn2 * {row_bytes}u, q_voff, d_voff);
+    SCHED_BARRIER();
+    P2_COMP_ROW(b1, rr + 1);
   }}
+  {{
+    int rn7 = (row_base + 7) < {out_features} ? (row_base + 7) : ({out_features} - 1);
+    Q8Half16 b1 = q8h16_load(W + (size_t)rn7 * {row_bytes}u, q_voff, d_voff);
+    SCHED_BARRIER();
+    P2_COMP_ROW(b0, 6);
+    P2_COMP_ROW(b1, 7);
+  }}
+  #undef P2_COMP_ROW
   WG_BARRIER();
   if (w_id == 0 && lane < 8) {{
     int row = row_base + lane;
@@ -1420,14 +1439,14 @@ static inline DEVICE_FN Q6kLoaded16 q6k16_load(
   r.d_bits = W_LOAD((const unsigned short*)(row_ptr + d_voff));
   return r;
 }}
-GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 128))) {_kname}(
+GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 128))) __attribute__((amdgpu_waves_per_eu(16, 16))) {_kname}(
     float* __restrict__ out, const unsigned char* __restrict__ W, {_x_ptr_t} __restrict__ x) {{
   SHARED_MEM float smem[4 * {_r} * 4];
   SHARED_MEM float xsum_lds[8][128];
   int gidx0 = (int)__ockl_get_group_id(0), lane = (int)__ockl_get_local_id(0), w_id = WAVE_UNIFORM((int)__ockl_get_local_id(1));
   int tid128 = w_id * 32 + lane;
   int t16 = lane & 15, sb_in_w = lane >> 4, half_id = t16 >> 3, sub = (t16 >> 1) & 3, half8 = t16 & 1;
-  int qh_sh_lo = (sub >> 1) * 2, qh_sh_hi = qh_sh_lo + 4;
+  int qh_sh_lo = (sub >> 1) * 2;
   int row_base = gidx0 * {_r}, smem_base = w_id * ({_r} * 4);
   int blk = w_id * 2 + sb_in_w;
   unsigned int blk_off = (unsigned int)(blk * 210);
@@ -1436,7 +1455,7 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 128))) {_kname}(
   unsigned int sc_voff = blk_off + (unsigned int)(192 + half_id * 8 + sub);
   unsigned int d_voff  = blk_off + 208u;
   int r0 = row_base < {out_features} ? row_base : ({out_features} - 1);
-  Q6kLoaded16 cur = q6k16_load(W + (size_t)r0 * {_row_bytes}u, ql_voff, qh_voff, sc_voff, d_voff);
+  Q6kLoaded16 b0 = q6k16_load(W + (size_t)r0 * {_row_bytes}u, ql_voff, qh_voff, sc_voff, d_voff);
   SCHED_BARRIER();
   int elem_lo = blk * 256 + half_id * 128 + sub * 16 + half8 * 8, elem_hi = elem_lo + 64;
   h2_t x_lo[4][4], x_hi[4][4];
@@ -1453,44 +1472,74 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 128))) {_kname}(
     xsum_lds[t][tid128] = slo; xsum_lds[4 + t][tid128] = shi;
     SCHED_BARRIER();
   }}
+  #define Q6K_T4_STEP(QR, R_IDX) do {{ \\
+    float dv = (float)(__builtin_bit_cast(half, (QR).d_bits)); \\
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f; \\
+    _Pragma("unroll") \\
+    for (int i = 0; i < 2; i++) {{ \\
+      unsigned int q_lo = ((QR).ql[i] & 0x0F0F0F0Fu) | ((((QR).qh[i] >> qh_sh_lo) & 0x03030303u) << 4); \\
+      unsigned int p0 = __builtin_amdgcn_perm(0x64006400u, q_lo, 0x05010500u); \\
+      unsigned int p1 = __builtin_amdgcn_perm(0x64006400u, q_lo, 0x05030502u); \\
+      acc0 = fdot2_u32(p0, x_lo[0][2*i], acc0); acc1 = fdot2_u32(p0, x_lo[1][2*i], acc1); \\
+      acc2 = fdot2_u32(p0, x_lo[2][2*i], acc2); acc3 = fdot2_u32(p0, x_lo[3][2*i], acc3); \\
+      acc0 = fdot2_u32(p1, x_lo[0][2*i+1], acc0); acc1 = fdot2_u32(p1, x_lo[1][2*i+1], acc1); \\
+      acc2 = fdot2_u32(p1, x_lo[2][2*i+1], acc2); acc3 = fdot2_u32(p1, x_lo[3][2*i+1], acc3); \\
+    }} \\
+    {{ \\
+      float s_lo = (float)(QR).sc_lo * dv; \\
+      acc0 = (acc0 - 1056.0f * xsum_lds[0][tid128]) * s_lo; \\
+      acc1 = (acc1 - 1056.0f * xsum_lds[1][tid128]) * s_lo; \\
+      acc2 = (acc2 - 1056.0f * xsum_lds[2][tid128]) * s_lo; \\
+      acc3 = (acc3 - 1056.0f * xsum_lds[3][tid128]) * s_lo; \\
+    }} \\
+    {{ \\
+      float s_hi = (float)(QR).sc_hi * dv; \\
+      float ah0 = 0.0f, ah1 = 0.0f; \\
+      _Pragma("unroll") \\
+      for (int i = 0; i < 2; i++) {{ \\
+        unsigned int q_hi = (((QR).ql[i] >> 4) & 0x0F0F0F0Fu) | ((((QR).qh[i] >> (qh_sh_lo + 4)) & 0x03030303u) << 4); \\
+        unsigned int p0 = __builtin_amdgcn_perm(0x64006400u, q_hi, 0x05010500u); \\
+        unsigned int p1 = __builtin_amdgcn_perm(0x64006400u, q_hi, 0x05030502u); \\
+        ah0 = fdot2_u32(p0, x_hi[0][2*i], ah0); ah1 = fdot2_u32(p0, x_hi[1][2*i], ah1); \\
+        ah0 = fdot2_u32(p1, x_hi[0][2*i+1], ah0); ah1 = fdot2_u32(p1, x_hi[1][2*i+1], ah1); \\
+      }} \\
+      acc0 += (ah0 - 1056.0f * xsum_lds[4][tid128]) * s_hi; \\
+      acc1 += (ah1 - 1056.0f * xsum_lds[5][tid128]) * s_hi; \\
+      ah0 = 0.0f; ah1 = 0.0f; \\
+      _Pragma("unroll") \\
+      for (int i = 0; i < 2; i++) {{ \\
+        unsigned int q_hi = (((QR).ql[i] >> 4) & 0x0F0F0F0Fu) | ((((QR).qh[i] >> (qh_sh_lo + 4)) & 0x03030303u) << 4); \\
+        unsigned int p0 = __builtin_amdgcn_perm(0x64006400u, q_hi, 0x05010500u); \\
+        unsigned int p1 = __builtin_amdgcn_perm(0x64006400u, q_hi, 0x05030502u); \\
+        ah0 = fdot2_u32(p0, x_hi[2][2*i], ah0); ah1 = fdot2_u32(p0, x_hi[3][2*i], ah1); \\
+        ah0 = fdot2_u32(p1, x_hi[2][2*i+1], ah0); ah1 = fdot2_u32(p1, x_hi[3][2*i+1], ah1); \\
+      }} \\
+      acc2 += (ah0 - 1056.0f * xsum_lds[6][tid128]) * s_hi; \\
+      acc3 += (ah1 - 1056.0f * xsum_lds[7][tid128]) * s_hi; \\
+    }} \\
+    wave32_sum4(acc0, acc1, acc2, acc3); \\
+    if (lane == 0) *((float4*)(&smem[smem_base + (R_IDX) * 4])) = (float4){{acc0, acc1, acc2, acc3}}; \\
+  }} while (0)
+  // Ping-pong 2-stage row prefetch (rr += 2): ZERO if(rr<7), ZERO cur=nxt copy, ZERO vmcnt(0) in hot loop!
   #pragma nounroll
-  for (int rr = 0; rr < {_r}; rr++) {{
-    Q6kLoaded16 nxt;
-    if (rr < {_r} - 1) {{
-      int rn = (row_base + rr + 1) < {out_features} ? (row_base + rr + 1) : ({out_features} - 1);
-      nxt = q6k16_load(W + (size_t)rn * {_row_bytes}u, ql_voff, qh_voff, sc_voff, d_voff);
-    }}
-    float dv = (float)(__builtin_bit_cast(half, cur.d_bits));
-    float s_lo = (float)cur.sc_lo * dv, s_hi = (float)cur.sc_hi * dv;
-    float acc[4] = {{0.0f, 0.0f, 0.0f, 0.0f}}, ahi[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
-    #pragma unroll
-    for (int i = 0; i < 2; i++) {{
-      unsigned int q_lo = (cur.ql[i] & 0x0F0F0F0Fu) | (((cur.qh[i] >> qh_sh_lo) & 0x03030303u) << 4);
-      unsigned int p0 = __builtin_amdgcn_perm(0x64006400u, q_lo, 0x05010500u);
-      unsigned int p1 = __builtin_amdgcn_perm(0x64006400u, q_lo, 0x05030502u);
-      acc[0] = fdot2_u32(p0, x_lo[0][2*i], acc[0]); acc[1] = fdot2_u32(p0, x_lo[1][2*i], acc[1]);
-      acc[2] = fdot2_u32(p0, x_lo[2][2*i], acc[2]); acc[3] = fdot2_u32(p0, x_lo[3][2*i], acc[3]);
-      acc[0] = fdot2_u32(p1, x_lo[0][2*i+1], acc[0]); acc[1] = fdot2_u32(p1, x_lo[1][2*i+1], acc[1]);
-      acc[2] = fdot2_u32(p1, x_lo[2][2*i+1], acc[2]); acc[3] = fdot2_u32(p1, x_lo[3][2*i+1], acc[3]);
-    }}
-    #pragma unroll
-    for (int t = 0; t < 4; t++) acc[t] = (acc[t] - 1056.0f * xsum_lds[t][tid128]) * s_lo;
-    #pragma unroll
-    for (int i = 0; i < 2; i++) {{
-      unsigned int q_hi = ((cur.ql[i] >> 4) & 0x0F0F0F0Fu) | (((cur.qh[i] >> qh_sh_hi) & 0x03030303u) << 4);
-      unsigned int p0 = __builtin_amdgcn_perm(0x64006400u, q_hi, 0x05010500u);
-      unsigned int p1 = __builtin_amdgcn_perm(0x64006400u, q_hi, 0x05030502u);
-      ahi[0] = fdot2_u32(p0, x_hi[0][2*i], ahi[0]); ahi[1] = fdot2_u32(p0, x_hi[1][2*i], ahi[1]);
-      ahi[2] = fdot2_u32(p0, x_hi[2][2*i], ahi[2]); ahi[3] = fdot2_u32(p0, x_hi[3][2*i], ahi[3]);
-      ahi[0] = fdot2_u32(p1, x_hi[0][2*i+1], ahi[0]); ahi[1] = fdot2_u32(p1, x_hi[1][2*i+1], ahi[1]);
-      ahi[2] = fdot2_u32(p1, x_hi[2][2*i+1], ahi[2]); ahi[3] = fdot2_u32(p1, x_hi[3][2*i+1], ahi[3]);
-    }}
-    #pragma unroll
-    for (int t = 0; t < 4; t++) acc[t] += (ahi[t] - 1056.0f * xsum_lds[4 + t][tid128]) * s_hi;
-    wave32_sum4(acc[0], acc[1], acc[2], acc[3]);
-    if (lane == 0) *((float4*)(&smem[smem_base + rr * 4])) = (float4){{acc[0], acc[1], acc[2], acc[3]}};
-    cur = nxt;
+  for (int rr = 0; rr < {_r - 2}; rr += 2) {{
+    int rn1 = (row_base + rr + 1) < {out_features} ? (row_base + rr + 1) : ({out_features} - 1);
+    Q6kLoaded16 b1 = q6k16_load(W + (size_t)rn1 * {_row_bytes}u, ql_voff, qh_voff, sc_voff, d_voff);
+    SCHED_BARRIER();
+    Q6K_T4_STEP(b0, rr);
+    int rn2 = (row_base + rr + 2) < {out_features} ? (row_base + rr + 2) : ({out_features} - 1);
+    b0 = q6k16_load(W + (size_t)rn2 * {_row_bytes}u, ql_voff, qh_voff, sc_voff, d_voff);
+    SCHED_BARRIER();
+    Q6K_T4_STEP(b1, rr + 1);
   }}
+  {{
+    int rn7 = (row_base + {_r - 1}) < {out_features} ? (row_base + {_r - 1}) : ({out_features} - 1);
+    Q6kLoaded16 b1 = q6k16_load(W + (size_t)rn7 * {_row_bytes}u, ql_voff, qh_voff, sc_voff, d_voff);
+    SCHED_BARRIER();
+    Q6K_T4_STEP(b0, {_r - 2});
+    Q6K_T4_STEP(b1, {_r - 1});
+  }}
+  #undef Q6K_T4_STEP
   WG_BARRIER();
   if (w_id == 0 && lane < {_r}) {{
     int row = row_base + lane;
@@ -2216,12 +2265,13 @@ static inline DEVICE_FN float swiglu_f32(float g, float u) {{
 }}
 """
 
-  # v9 Live-verified AMD:0 T=8 winner for shexp_gu_gl (o512_i2048): gu_pt2_r4 (0.825ms vs 1.903ms, 2.31x, -1.078ms, V=62, 32/32 occ!)
-  if T == 8 and n_lanes_row == 128 and 256 <= out_features < 2048:
+  # v9/v11 Live-verified AMD:0 T=6, 8 winner for shexp_gu_gl (o512_i2048): pt2 2-token streaming (V<=64, 32/32 occ, 0 spills!)
+  if T in (6, 8) and n_lanes_row == 128 and 256 <= out_features < 2048:
     _r = 4
     _n_wg = (out_features + _r - 1) // _r
-    _sm_stride = _r * 8 * 2
-    _kname = f"rdna3_q80_swiglu_pt2_w4_r{_r}_g1_o{out_features}_i{in_features}_{sfx}{'_d' if has_dep else ''}"
+    _t_pairs = T // 2
+    _sm_stride = _r * T * 2
+    _kname = kname if T == 6 else f"rdna3_q80_swiglu_pt2_w4_r{_r}_g1_o{out_features}_i{in_features}_{sfx}{'_d' if has_dep else ''}"
     _gl_sig_out = "float* __restrict__ out_gl, " if with_gl else ""
     _gl_sig_in = (f", {gl_ptr_t} __restrict__ w_gl_raw" if gl_raw_u8 else f", {gl_ptr_t} __restrict__ w_gl") if with_gl else ""
     _load_pair = (
@@ -2256,25 +2306,25 @@ static inline DEVICE_FN float swiglu_f32(float g, float u) {{
       wg8[2*i+1] = pack_f2_h2((float)w_gl[elem + i*4 + 2], (float)w_gl[elem + i*4 + 3]);
     }}
     #pragma unroll
-    for (int t = 0; t < 8; t++) {{
+    for (int t = 0; t < {T}; t++) {{
       {x_ptr_t} xp = x + t * {in_features} + elem;
       float dd = 0.0f;
       #pragma unroll
       for (int i = 0; i < 4; i++) {{{_load_gl_x4}
       }}
       float ws = wave32_sum(dd);
-      if (lane == 0) smem[w_id * 8 + t] = ws;
+      if (lane == 0) smem[w_id * {T} + t] = ws;
     }}
     WG_BARRIER();
-    if (w_id == 0 && lane < 8) {{
+    if (w_id == 0 && lane < {T}) {{
       float tot = 0.0f;
       #pragma unroll
-      for (int ww = 0; ww < 4; ww++) tot += smem[ww * 8 + lane];
+      for (int ww = 0; ww < 4; ww++) tot += smem[ww * {T} + lane];
       out_gl[lane] = tot;
     }}
   }}"""
     _pt2_gu_body = q8_helpers + f"""
-GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 128))) {_kname}(
+GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 128))) __attribute__((amdgpu_waves_per_eu(16, 16))) {_kname}(
     float* __restrict__ out, {_gl_sig_out}const unsigned char* __restrict__ Wg, const unsigned char* __restrict__ Wu,
     {x_ptr_t} __restrict__ x{_gl_sig_in}{dep_sig}) {{
   SHARED_MEM float smem[4 * {_sm_stride}];
@@ -2290,7 +2340,7 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 128))) {_kname}(
     SCHED_BARRIER();
     float dwg = (float)(__builtin_bit_cast(half, wg.d_bits)), dwu = (float)(__builtin_bit_cast(half, wu.d_bits));
     #pragma nounroll
-    for (int tb = 0; tb < 4; tb++) {{
+    for (int tb = 0; tb < {_t_pairs}; tb++) {{
       {x_ptr_t} xp0 = x + (tb * 2 + 0) * {in_features} + elem;
       {x_ptr_t} xp1 = x + (tb * 2 + 1) * {in_features} + elem;
       float s0 = 0.0f, s1 = 0.0f, g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
@@ -2313,10 +2363,10 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 128))) {_kname}(
       float ru0 = (u0 - 1152.0f * s0) * dwu, ru1 = (u1 - 1152.0f * s1) * dwu;
       wave32_sum4(rg0, rg1, ru0, ru1);
       if (lane == 0) {{
-        smem[smem_base + rr * 8 + tb * 2] = rg0;
-        smem[smem_base + rr * 8 + tb * 2 + 1] = rg1;
-        smem[smem_base + ({_r} + rr) * 8 + tb * 2] = ru0;
-        smem[smem_base + ({_r} + rr) * 8 + tb * 2 + 1] = ru1;
+        smem[smem_base + rr * {T} + tb * 2] = rg0;
+        smem[smem_base + rr * {T} + tb * 2 + 1] = rg1;
+        smem[smem_base + ({_r} + rr) * {T} + tb * 2] = ru0;
+        smem[smem_base + ({_r} + rr) * {T} + tb * 2 + 1] = ru1;
       }}
       SCHED_BARRIER();
     }}
@@ -2326,12 +2376,12 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 128))) {_kname}(
     int row = row_base + lane;
     if (row < {out_features}) {{
       #pragma unroll
-      for (int t = 0; t < 8; t++) {{
+      for (int t = 0; t < {T}; t++) {{
         float sg = 0.0f, su = 0.0f;
         #pragma unroll
         for (int ww = 0; ww < 4; ww++) {{
           int bw = ww * {_sm_stride};
-          sg += smem[bw + lane * 8 + t]; su += smem[bw + ({_r} + lane) * 8 + t];
+          sg += smem[bw + lane * {T} + t]; su += smem[bw + ({_r} + lane) * {T} + t];
         }}
         out[t * {out_features} + row] = swiglu_f32(sg, su);
       }}
@@ -2471,7 +2521,128 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {total_threads}))) 
     }}
   }}""")
     )
-    body = q8_helpers + f"""
+    if T == 4:
+      _gl_epilogue_t4 = "" if not with_gl else f"""
+  if (gidx0 == 0) {{
+    WG_BARRIER();{"\n    const float* w_gl = (const float*)w_gl_raw;" if gl_raw_u8 else ""}
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {{
+      h2_t w0 = pack_f2_h2((float)w_gl[elem + i*4 + 0], (float)w_gl[elem + i*4 + 1]);
+      h2_t w1 = pack_f2_h2((float)w_gl[elem + i*4 + 2], (float)w_gl[elem + i*4 + 3]);
+      d0 = fdot2_u32(w0, xh[0][2*i], fdot2_u32(w1, xh[0][2*i+1], d0));
+      d1 = fdot2_u32(w0, xh[1][2*i], fdot2_u32(w1, xh[1][2*i+1], d1));
+      d2 = fdot2_u32(w0, xh[2][2*i], fdot2_u32(w1, xh[2][2*i+1], d2));
+      d3 = fdot2_u32(w0, xh[3][2*i], fdot2_u32(w1, xh[3][2*i+1], d3));
+    }}
+    wave32_sum4(d0, d1, d2, d3);
+    if (lane == 0) *((float4*)(&smem[w_id * 4])) = (float4){{d0, d1, d2, d3}};
+    WG_BARRIER();
+    if (w_id == 0 && lane < 4) {{
+      float tot = 0.0f;
+      #pragma unroll
+      for (int w = 0; w < {waves_per_row}; w++) tot += smem[w * 4 + lane];
+      out_gl[lane] = tot;
+    }}
+  }}"""
+      body = q8_helpers + f"""
+GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {total_threads}))) __attribute__((amdgpu_waves_per_eu(16, 16))) {kname}(
+    float* __restrict__ out, {gl_sig_out}const unsigned char* __restrict__ Wg, const unsigned char* __restrict__ Wu, {x_ptr_t} __restrict__ x{gl_sig_in}{dep_sig}) {{
+  SHARED_MEM float smem[{groups_per_wg} * {waves_per_row} * {smem_stride}];
+  SHARED_MEM float xsum_lds[4][{total_threads}];
+  int gidx0 = (int)__ockl_get_group_id(0);
+  int lane  = (int)__ockl_get_local_id(0);
+  int w_id  = WAVE_UNIFORM((int)__ockl_get_local_id(1));
+  int grp   = WAVE_UNIFORM((int)__ockl_get_local_id(2));
+  int row_base = (gidx0 * {groups_per_wg} + grp) * {rows_per_group};
+  int smem_base = (grp * {waves_per_row} + w_id) * {smem_stride};
+
+  int lg  = w_id * 32 + lane;
+  int tid = (grp * {waves_per_row} + w_id) * 32 + lane;
+  int blk = lg >> 1;
+  int h16 = lg & 1;
+  int elem = blk * 32 + h16 * 16;
+
+  h2_t xh[4][8];
+  #pragma unroll
+  for (int t = 0; t < 4; t++) {{
+    {x_ptr_t} xp = x + t * {in_features} + elem;
+    float s = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {{
+      {load_x16}
+      s = fdot2_u32(0x3c003c00u, xh[t][2*i], fdot2_u32(0x3c003c00u, xh[t][2*i+1], s));
+    }}
+    xsum_lds[t][tid] = s;
+    SCHED_BARRIER();
+  }}
+
+  unsigned int d_voff = (unsigned int)(blk * 34);
+  unsigned int q_voff = d_voff + 2u + (unsigned int)(h16 * 16);
+  int r0 = row_base < {out_features} ? row_base : ({out_features} - 1);
+  #define SWIGLU_T4_COMP(QR, DST_IDX) do {{ \\
+    float dw = (float)(__builtin_bit_cast(half, (QR).d_bits)); \\
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f; \\
+    _Pragma("unroll") \\
+    for (int i = 0; i < 4; i++) {{ \\
+      unsigned int u = (QR).q[i] ^ 0x80808080u; \\
+      unsigned int p0 = __builtin_amdgcn_perm(0x64006400u, u, 0x05010500u); \\
+      unsigned int p1 = __builtin_amdgcn_perm(0x64006400u, u, 0x05030502u); \\
+      a0 = fdot2_u32(p0, xh[0][2*i], a0); a1 = fdot2_u32(p0, xh[1][2*i], a1); \\
+      a2 = fdot2_u32(p0, xh[2][2*i], a2); a3 = fdot2_u32(p0, xh[3][2*i], a3); \\
+      a0 = fdot2_u32(p1, xh[0][2*i+1], a0); a1 = fdot2_u32(p1, xh[1][2*i+1], a1); \\
+      a2 = fdot2_u32(p1, xh[2][2*i+1], a2); a3 = fdot2_u32(p1, xh[3][2*i+1], a3); \\
+    }} \\
+    float bias = -1152.0f * dw; \\
+    a0 = a0 * dw + bias * xsum_lds[0][tid]; a1 = a1 * dw + bias * xsum_lds[1][tid]; \\
+    a2 = a2 * dw + bias * xsum_lds[2][tid]; a3 = a3 * dw + bias * xsum_lds[3][tid]; \\
+    wave32_sum4(a0, a1, a2, a3); \\
+    if (lane == 0) *((float4*)(&smem[smem_base + (DST_IDX) * 4])) = (float4){{a0, a1, a2, a3}}; \\
+  }} while (0)
+  Q8Half16 cur = q8h16_load(Wg + (size_t)r0 * {row_bytes}u, q_voff, d_voff);
+  #pragma nounroll
+  for (int r = 0; r < {rows_per_group} - 1; r++) {{
+    int rn = (row_base + r + 1) < {out_features} ? (row_base + r + 1) : ({out_features} - 1);
+    Q8Half16 nxt = q8h16_load(Wg + (size_t)rn * {row_bytes}u, q_voff, d_voff);
+    SWIGLU_T4_COMP(cur, r);
+    cur = nxt;
+  }}
+  {{
+    Q8Half16 nxt = q8h16_load(Wu + (size_t)r0 * {row_bytes}u, q_voff, d_voff);
+    SWIGLU_T4_COMP(cur, {rows_per_group - 1});
+    cur = nxt;
+  }}
+  #pragma nounroll
+  for (int r = 0; r < {rows_per_group} - 1; r++) {{
+    int rn = (row_base + r + 1) < {out_features} ? (row_base + r + 1) : ({out_features} - 1);
+    Q8Half16 nxt = q8h16_load(Wu + (size_t)rn * {row_bytes}u, q_voff, d_voff);
+    SWIGLU_T4_COMP(cur, {rows_per_group} + r);
+    cur = nxt;
+  }}
+  SWIGLU_T4_COMP(cur, {2 * rows_per_group - 1});
+  #undef SWIGLU_T4_COMP
+
+  WG_BARRIER();
+  if (w_id == 0 && lane < {rows_per_group}) {{
+    int row = row_base + lane;
+    if (row < {out_features}) {{
+      #pragma unroll
+      for (int t = 0; t < 4; t++) {{
+        float sg = 0.0f, su = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < {waves_per_row}; w++) {{
+          int base_w = (grp * {waves_per_row} + w) * {smem_stride};
+          sg += smem[base_w + lane * 4 + t];
+          su += smem[base_w + ({rows_per_group} + lane) * 4 + t];
+        }}
+        out[t * {out_features} + row] = swiglu_f32(sg, su);
+      }}
+    }}
+  }}{_gl_epilogue_t4}
+}}
+"""
+    else:
+      body = q8_helpers + f"""
 GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {total_threads}))){" __attribute__((amdgpu_waves_per_eu(12, 12)))" if T in (5, 6) else ""} {kname}(
     float* __restrict__ out, {gl_sig_out}const unsigned char* __restrict__ Wg, const unsigned char* __restrict__ Wu, {x_ptr_t} __restrict__ x{gl_sig_in}{dep_sig}) {{
   SHARED_MEM float smem[{groups_per_wg} * {waves_per_row} * {smem_stride}];
@@ -2981,8 +3152,74 @@ def _gen_f16_t3(out_features: int, in_features: int, x_is_f16: bool = False, T: 
     }}
   }}"""
   )
+  if T in (6, 8) and rows_per_group == 2 and n_chunks == 1 and not direct_out:
+    # Pin both W rows in registers (16 VGPRs) and stream x in 2-token pairs -> V<=48 (32/32 occ vs V=108/140!), 0 spills!
+    _t_pairs = T // 2
+    _load_xp2 = (
+      """
+      u4_a4 hv00 = *((const u4_a4*)(xp0 + 0)), hv01 = *((const u4_a4*)(xp0 + 8));
+      u4_a4 hv10 = *((const u4_a4*)(xp1 + 0)), hv11 = *((const u4_a4*)(xp1 + 8));
+      h2_t x0[8] = {hv00[0],hv00[1],hv00[2],hv00[3],hv01[0],hv01[1],hv01[2],hv01[3]};
+      h2_t x1[8] = {hv10[0],hv10[1],hv10[2],hv10[3],hv11[0],hv11[1],hv11[2],hv11[3]};"""
+      if x_is_f16 else
+      """
+      h2_t x0[8], x1[8];
+      #pragma unroll
+      for (int i = 0; i < 4; i++) {
+        float4 v0 = *((const float4*)(xp0 + i*4)), v1 = *((const float4*)(xp1 + i*4));
+        x0[2*i] = pack_f2_h2(v0.x, v0.y); x0[2*i+1] = pack_f2_h2(v0.z, v0.w);
+        x1[2*i] = pack_f2_h2(v1.x, v1.y); x1[2*i+1] = pack_f2_h2(v1.z, v1.w);
+      }"""
+    )
+    body = f"""
+GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {total_threads}))) __attribute__((amdgpu_waves_per_eu(16, 16))) {kname}(
+    float* __restrict__ out, const half* __restrict__ W, {x_ptr_t} __restrict__ x) {{
+  {smem_decl}
+  int gidx0 = (int)__ockl_get_group_id(0);
+  int lane  = (int)__ockl_get_local_id(0);
+  int w_id  = WAVE_UNIFORM((int)__ockl_get_local_id(1));
+  int grp   = WAVE_UNIFORM((int)__ockl_get_local_id(2));
+  int row_base = (gidx0 * {groups_per_wg} + grp) * 2;
+  {smem_base_decl}
+  int elem = (w_id * 32 + lane) * 16;
+  int r0 = row_base < {out_features} ? row_base : ({out_features} - 1);
+  int r1 = (row_base + 1) < {out_features} ? (row_base + 1) : ({out_features} - 1);
+  const u4_a4* wp0 = (const u4_a4*)(W + (size_t)r0 * {in_features}u + elem);
+  const u4_a4* wp1 = (const u4_a4*)(W + (size_t)r1 * {in_features}u + elem);
+  u4_a4 c0 = W_LOAD(&wp0[0]), c1 = W_LOAD(&wp0[1]);
+  u4_a4 n0 = W_LOAD(&wp1[0]), n1 = W_LOAD(&wp1[1]);
+  #pragma nounroll
+  for (int tb = 0; tb < {_t_pairs}; tb++) {{
+    {x_ptr_t} xp0 = x + (tb * 2 + 0) * {in_features} + elem;
+    {x_ptr_t} xp1 = x + (tb * 2 + 1) * {in_features} + elem;
+    {_load_xp2}
+    float a00 = 0.0f, a01 = 0.0f, a10 = 0.0f, a11 = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {{
+      a00 = fdot2_u32(c0[i], x0[i], a00); a01 = fdot2_u32(c0[i], x1[i], a01);
+      a10 = fdot2_u32(n0[i], x0[i], a10); a11 = fdot2_u32(n0[i], x1[i], a11);
+    }}
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {{
+      a00 = fdot2_u32(c1[i], x0[4+i], a00); a01 = fdot2_u32(c1[i], x1[4+i], a01);
+      a10 = fdot2_u32(n1[i], x0[4+i], a10); a11 = fdot2_u32(n1[i], x1[4+i], a11);
+    }}
+    wave32_sum4(a00, a01, a10, a11);
+    if (lane == 0) {{
+      smem[smem_base + tb * 2 + 0] = a00;
+      smem[smem_base + tb * 2 + 1] = a01;
+      smem[smem_base + {T} + tb * 2 + 0] = a10;
+      smem[smem_base + {T} + tb * 2 + 1] = a11;
+    }}
+  }}
+  {epilogue}
+}}
+"""
+    return _preamble(nt) + body, (n_wg, 1, 1), lsize, kname
+
+  wpe_f16 = " __attribute__((amdgpu_waves_per_eu(16, 16)))" if T <= 4 else ""
   body = f"""
-GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {total_threads}))) {kname}(
+GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {total_threads}))){wpe_f16} {kname}(
     float* __restrict__ out, const half* __restrict__ W, {x_ptr_t} __restrict__ x) {{
   {smem_decl}
   int gidx0 = (int)__ockl_get_group_id(0);
@@ -3177,7 +3414,7 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 128))) {kname}(
 """
     return _preamble(nt) + body, (n_wg, 1, 1), (32, 4, 1), kname
 
-  # 1-barrier cooperative DPP+permlane16 + 2x2 register-tiled pt2 (V=72, 0 spills across T=4, 6, 8!)
+  # 1-barrier cooperative DPP+permlane16 + 2x2 register-tiled pt2 (V<=64, 32/32 occ, 0 spills across T=4, 6, 8!)
   w = 4 if use_mode == "pt2_w4" else 8
   n_groups = w * 2
   threads = w * 32
@@ -3185,13 +3422,14 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 128))) {kname}(
   n_wg = dim // n_groups
   kname = f"rdna3_q80_h16_coop_pt2_w{w}r4_p1b_hcmix_s{eff_x_stride}_o{out_features}_i{in_features}_{sfx}"
   body = q8_struct + f"""
-GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {threads}))) {kname}(
+GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {threads}))) __attribute__((amdgpu_waves_per_eu(16, 16))) {kname}(
     float* __restrict__ out,
     const unsigned char* __restrict__ W,
     {x_ptr_t} __restrict__ x,
     const float* __restrict__ xn) {{
   SHARED_MEM h2_t x_lds[{T}][128];
   SHARED_MEM float xsum_lds[{T}][16];
+  SHARED_MEM float mix_lds[{n_groups}][{T}];
   int gidx0 = (int)__ockl_get_group_id(0), lane = (int)__ockl_get_local_id(0), wid = WAVE_UNIFORM((int)__ockl_get_local_id(1));
   int tid = wid * 32 + lane;
   for (int idx = tid; idx < {T * 128}; idx += {threads}) {{
@@ -3213,56 +3451,55 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {threads}))) {kname
   Q8Half16 w0 = q8h16_load(W + (size_t)(0 * {dim} + d) * {row_bytes}u, q_voff, d_voff);
   Q8Half16 w1 = q8h16_load(W + (size_t)(1 * {dim} + d) * {row_bytes}u, q_voff, d_voff);
   WG_BARRIER();
-  float mix[{T}];
-  #pragma unroll
-  for (int t = 0; t < {T}; t++) mix[t] = 0.0f;
-  #pragma nounroll
-  for (int rp = 0; rp < 2; rp++) {{
-    int r0 = (rp * 2 + 0) * {dim} + d;
-    int r1 = (rp * 2 + 1) * {dim} + d;
-    Q8Half16 nw0, nw1;
-    if (rp == 0) {{
-      nw0 = q8h16_load(W + (size_t)(2 * {dim} + d) * {row_bytes}u, q_voff, d_voff);
-      nw1 = q8h16_load(W + (size_t)(3 * {dim} + d) * {row_bytes}u, q_voff, d_voff);
-    }}
-    float dw0 = (float)(__builtin_bit_cast(half, w0.d_bits)), dw1 = (float)(__builtin_bit_cast(half, w1.d_bits));
-    #pragma nounroll
-    for (int tb = 0; tb < {t_pairs}; tb++) {{
-      const h2_t* lp0 = &x_lds[tb * 2 + 0][l16 * 8];
-      const h2_t* lp1 = &x_lds[tb * 2 + 1][l16 * 8];
-      float a00 = 0.0f, a01 = 0.0f, a10 = 0.0f, a11 = 0.0f;
-      #pragma unroll
-      for (int i = 0; i < 4; i++) {{
-        h2_t x00 = lp0[2*i], x01 = lp0[2*i+1], x10 = lp1[2*i], x11 = lp1[2*i+1];
-        unsigned int u0 = w0.q[i] ^ 0x80808080u;
-        unsigned int p00 = __builtin_amdgcn_perm(0x64006400u, u0, 0x05010500u);
-        unsigned int p01 = __builtin_amdgcn_perm(0x64006400u, u0, 0x05030502u);
-        a00 = fdot2_u32(p00, x00, a00); a01 = fdot2_u32(p00, x10, a01);
-        a00 = fdot2_u32(p01, x01, a00); a01 = fdot2_u32(p01, x11, a01);
-        unsigned int u1 = w1.q[i] ^ 0x80808080u;
-        unsigned int p10 = __builtin_amdgcn_perm(0x64006400u, u1, 0x05010500u);
-        unsigned int p11 = __builtin_amdgcn_perm(0x64006400u, u1, 0x05030502u);
-        a10 = fdot2_u32(p10, x00, a10); a11 = fdot2_u32(p10, x10, a11);
-        a10 = fdot2_u32(p11, x01, a10); a11 = fdot2_u32(p11, x11, a11);
-      }}
-      float s0 = xsum_lds[tb * 2 + 0][l16], s1 = xsum_lds[tb * 2 + 1][l16];
-      float v00 = (a00 - 1152.0f * s0) * dw0, v01 = (a01 - 1152.0f * s1) * dw0;
-      float v10 = (a10 - 1152.0f * s0) * dw1, v11 = (a11 - 1152.0f * s1) * dw1;
-      halfwave16_sum4(v00, v01, v10, v11);
-      if (l16 == 0) {{
-        int t0 = tb * 2 + 0, t1 = tb * 2 + 1;
-        mix[t0] += FAST_RCP(1.0f + fast_exp2_f32(-1.4426950408889634f * v00)) * xn[t0 * {out_features} + r0]
-                 + FAST_RCP(1.0f + fast_exp2_f32(-1.4426950408889634f * v10)) * xn[t0 * {out_features} + r1];
-        mix[t1] += FAST_RCP(1.0f + fast_exp2_f32(-1.4426950408889634f * v01)) * xn[t1 * {out_features} + r0]
-                 + FAST_RCP(1.0f + fast_exp2_f32(-1.4426950408889634f * v11)) * xn[t1 * {out_features} + r1];
-      }}
-    }}
-    w0 = nw0; w1 = nw1;
-  }}
-  if (l16 == 0) {{
-    #pragma unroll
-    for (int t = 0; t < {T}; t++) out[t * {dim} + d] = mix[t] * {inv_c_lit};
-  }}
+  Q8Half16 nw0 = q8h16_load(W + (size_t)(2 * {dim} + d) * {row_bytes}u, q_voff, d_voff);
+  Q8Half16 nw1 = q8h16_load(W + (size_t)(3 * {dim} + d) * {row_bytes}u, q_voff, d_voff);
+  SCHED_BARRIER();
+  #define HCMIX_PASS(WA, WB, RP_IDX) do {{ \\
+    float dw0 = (float)(__builtin_bit_cast(half, (WA).d_bits)), dw1 = (float)(__builtin_bit_cast(half, (WB).d_bits)); \\
+    _Pragma("nounroll") \\
+    for (int tb = 0; tb < {t_pairs}; tb++) {{ \\
+      const h2_t* lp0 = &x_lds[tb * 2 + 0][l16 * 8]; \\
+      const h2_t* lp1 = &x_lds[tb * 2 + 1][l16 * 8]; \\
+      float a00 = 0.0f, a01 = 0.0f, a10 = 0.0f, a11 = 0.0f; \\
+      _Pragma("unroll") \\
+      for (int i = 0; i < 4; i++) {{ \\
+        unsigned int u0 = (WA).q[i] ^ 0x80808080u; \\
+        unsigned int p00 = __builtin_amdgcn_perm(0x64006400u, u0, 0x05010500u); \\
+        unsigned int p01 = __builtin_amdgcn_perm(0x64006400u, u0, 0x05030502u); \\
+        h2_t xa = lp0[2*i], xb = lp0[2*i+1]; \\
+        a00 = fdot2_u32(p00, xa, a00); a00 = fdot2_u32(p01, xb, a00); \\
+        unsigned int u1 = (WB).q[i] ^ 0x80808080u; \\
+        unsigned int p10 = __builtin_amdgcn_perm(0x64006400u, u1, 0x05010500u); \\
+        unsigned int p11 = __builtin_amdgcn_perm(0x64006400u, u1, 0x05030502u); \\
+        a10 = fdot2_u32(p10, xa, a10); a10 = fdot2_u32(p11, xb, a10); \\
+        xa = lp1[2*i]; xb = lp1[2*i+1]; \\
+        a01 = fdot2_u32(p00, xa, a01); a01 = fdot2_u32(p01, xb, a01); \\
+        a11 = fdot2_u32(p10, xa, a11); a11 = fdot2_u32(p11, xb, a11); \\
+      }} \\
+      float s0 = xsum_lds[tb * 2 + 0][l16], s1 = xsum_lds[tb * 2 + 1][l16]; \\
+      float v00 = (a00 - 1152.0f * s0) * dw0, v01 = (a01 - 1152.0f * s1) * dw0; \\
+      float v10 = (a10 - 1152.0f * s0) * dw1, v11 = (a11 - 1152.0f * s1) * dw1; \\
+      halfwave16_sum4(v00, v01, v10, v11); \\
+      if (l16 == 0) {{ \\
+        int t0 = tb * 2 + 0, t1 = tb * 2 + 1; \\
+        int r0 = ((RP_IDX) * 2) * {dim} + d; \\
+        float m0 = FAST_RCP(1.0f + fast_exp2_f32(-1.4426950408889634f * v00)) * xn[t0 * {out_features} + r0] \\
+                 + FAST_RCP(1.0f + fast_exp2_f32(-1.4426950408889634f * v10)) * xn[t0 * {out_features} + r0 + {dim}]; \\
+        float m1 = FAST_RCP(1.0f + fast_exp2_f32(-1.4426950408889634f * v01)) * xn[t1 * {out_features} + r0] \\
+                 + FAST_RCP(1.0f + fast_exp2_f32(-1.4426950408889634f * v11)) * xn[t1 * {out_features} + r0 + {dim}]; \\
+        if ((RP_IDX) == 0) {{ \\
+          mix_lds[grp][t0] = m0; \\
+          mix_lds[grp][t1] = m1; \\
+        }} else {{ \\
+          out[t0 * {dim} + d] = (mix_lds[grp][t0] + m0) * {inv_c_lit}; \\
+          out[t1 * {dim} + d] = (mix_lds[grp][t1] + m1) * {inv_c_lit}; \\
+        }} \\
+      }} \\
+    }} \\
+  }} while (0)
+  HCMIX_PASS(w0, w1, 0);
+  HCMIX_PASS(nw0, nw1, 1);
+  #undef HCMIX_PASS
 }}
 """
   return _preamble(nt) + body, (n_wg, 1, 1), (32, w, 1), kname

@@ -266,7 +266,8 @@ impl<'a> Parser<'a> {
 
     fn parse_obj(&mut self) -> Result<Json, String> {
         self.pos += 1; // '{'
-        let mut entries = Vec::new();
+        let mut entries: Vec<(String, Json)> = Vec::new();
+        let mut index: Option<std::collections::HashMap<String, usize>> = None;
         if self.peek() == Some(b'}') {
             self.pos += 1;
             return Ok(Json::Object(entries));
@@ -281,10 +282,25 @@ impl<'a> Parser<'a> {
             }
             self.pos += 1;
             let v = self.parse_val()?;
-            if let Some(existing) = entries.iter_mut().find(|(ek, _): &&mut (String, Json)| ek == &k) {
+            if let Some(ref mut map) = index {
+                if let Some(&idx) = map.get(&k) {
+                    entries[idx].1 = v;
+                } else {
+                    let idx = entries.len();
+                    map.insert(k.clone(), idx);
+                    entries.push((k, v));
+                }
+            } else if let Some(existing) = entries.iter_mut().find(|(ek, _)| ek == &k) {
                 existing.1 = v;
             } else {
                 entries.push((k, v));
+                if entries.len() == 32 {
+                    let mut map = std::collections::HashMap::with_capacity(64);
+                    for (idx, (ek, _)) in entries.iter().enumerate() {
+                        map.insert(ek.clone(), idx);
+                    }
+                    index = Some(map);
+                }
             }
             match self.peek() {
                 Some(b',') => self.pos += 1,

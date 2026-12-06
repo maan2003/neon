@@ -1040,7 +1040,8 @@ class Qwen4DFlash2Head:
         if apply_target_output_norm and hasattr(model, "output_norm"):
           h = model.output_norm(h)
         out_mod = model.output
-        out_f, in_f = int(out_mod.weight.shape[0]), int(out_mod.weight.shape[1])
+        out_f = int(out_mod.out_features) if hasattr(out_mod, "out_features") else int(out_mod.weight.shape[0])
+        in_f = int(out_mod.in_features) if hasattr(out_mod, "in_features") else int(out_mod.weight.shape[1])
         t_tot = 1
         for s in h.shape[:-1]:
           t_tot *= int(s)
@@ -1068,12 +1069,34 @@ class Qwen4DFlash2Head:
           else:
             out = _df_rdna3_q6k(h, packed, out_f, in_f)
             self._lm_head_shortlist = None
+        elif (
+          hasattr(out_mod, "trellis")
+          and hasattr(out_mod, "suh")
+          and hasattr(out_mod, "svh")
+          and sl_p > 0
+          and (sl_p % 128) == 0
+          and 1 <= t_tot <= 8
+          and (in_f % 128) == 0
+          and (out_f % 128) == 0
+        ):
+          from rdna3_exl3_kernels import exl3_dense_decode as _exl3_dense_decode
+          out = _exl3_dense_decode(
+            h.reshape(1, t_tot, in_f),
+            out_mod.trellis, out_mod.suh, out_mod.svh,
+            out_mod.K, sl_v, in_f,
+            out_fp16=bool(getattr(out_mod, "out_fp16", False)),
+            nt=bool(getattr(out_mod, "nt", False)),
+            full_out_features=out_f,
+            shortlist_prefix=sl_p,
+            special_base=sl_sb,
+          )
+          self._lm_head_shortlist = (sl_p, sl_sb, sl_v)
         else:
           out = out_mod(h)
           self._lm_head_shortlist = None
         if str(out.device) != str(self.device):
           out = out.to(self.device)
-        if sl_p == 0 and (pad := int(out.shape[-1]) - vocab_sz) > 0:
+        if self._lm_head_shortlist is None and (pad := int(out.shape[-1]) - vocab_sz) > 0:
           out = out[..., :vocab_sz].pad(((0, 0),) * (out.ndim - 1) + ((0, pad),), value=float("-inf"))
         return out.reshape(-1, int(out.shape[-1])).float()
 
@@ -1081,7 +1104,10 @@ class Qwen4DFlash2Head:
       if lm_head_fn is None:
         vocab_sz_m = int(getattr(getattr(model, "config", None), "vocab_size", self.cfg.vocab_size))
         sl_p0, sl_sb0, sl_v0 = resolve_dflash_vocab_shortlist(vocab_sz_m)
-        self._lm_head_shortlist = (sl_p0, sl_sb0, sl_v0) if sl_p0 > 0 else None
+        if hasattr(model.output, "trellis"):
+          self._lm_head_shortlist = (sl_p0, sl_sb0, sl_v0) if (sl_p0 > 0 and (sl_p0 % 128) == 0) else None
+        else:
+          self._lm_head_shortlist = (sl_p0, sl_sb0, sl_v0) if sl_p0 > 0 else None
       else:
         self._lm_head_shortlist = None
       try:
@@ -1152,13 +1178,15 @@ class Qwen4DFlash2Head:
         return t.to(target_dev).cast(target_dtype).contiguous().realize()
       return t.to(target_dev).cast(target_dtype).contiguous().realize()
 
-    def _load_linear(name: str, quantize_ok: bool = True) -> _DenseLinear:
-      if eff_wd == "q5" and quantize_ok:
+    commit_q8 = (eff_wd == "q5") and (os.environ.get("DFLASH_COMMIT_Q8", "1") != "0")
+
+    def _load_linear(name: str, quantize_ok: bool = True, *, force_q8: bool = False) -> _DenseLinear:
+      if eff_wd == "q5" and quantize_ok and not force_q8:
         # Quantize BF16 -> FP32 -> RDNA3-native 16B-aligned Q5_K (176 B / 256 elems)
         w_f32 = _read_tensor(name, dev, dtypes.float32)
         ql = _quantize_to_rdna3_q5k(w_f32, dev)
         lin = _DenseLinear(q5k_linear=ql)
-      elif eff_wd == "q8" and quantize_ok:
+      elif (eff_wd == "q8" or force_q8) and quantize_ok:
         # Quantize BF16 -> FP32 -> GGML Q8_0 (34B / 32 elems)
         w_f32 = _read_tensor(name, dev, dtypes.float32)
         ql = _quantize_to_ggml_q8_0(w_f32, dev)
@@ -1209,7 +1237,7 @@ class Qwen4DFlash2Head:
       return t
 
     # Context fusion (keep tiny 1D norms & conv bases in FP32: 0.41 MiB total, lossless BF16->FP32, 0 runtime casts!)
-    head.fc = _load_linear("fc.weight", quantize_ok=True)
+    head.fc = _load_linear("fc.weight", quantize_ok=True, force_q8=commit_q8)
     head.hidden_norm = _load_param("hidden_norm.weight", dtypes.float32)
     head.norm = _load_param("norm.weight", dtypes.float32)
 
@@ -1234,13 +1262,22 @@ class Qwen4DFlash2Head:
         hidden_size=cfg.hidden_size,
       )
       if eff_wd == "q5":
-        q_u8 = _quantize_to_rdna3_q5k_raw(_read_tensor(f"{p}.self_attn.q_proj.weight", dev, dtypes.float32), dev)
-        k_u8 = _quantize_to_rdna3_q5k_raw(_read_tensor(f"{p}.self_attn.k_proj.weight", dev, dtypes.float32), dev)
-        v_u8 = _quantize_to_rdna3_q5k_raw(_read_tensor(f"{p}.self_attn.v_proj.weight", dev, dtypes.float32), dev)
-        kv_u8 = Tensor.cat(k_u8, v_u8, dim=0).contiguous().realize()
-        qkv_u8 = Tensor.cat(q_u8, kv_u8, dim=0).contiguous().realize()
+        q_f32 = _read_tensor(f"{p}.self_attn.q_proj.weight", dev, dtypes.float32)
+        k_f32 = _read_tensor(f"{p}.self_attn.k_proj.weight", dev, dtypes.float32)
+        v_f32 = _read_tensor(f"{p}.self_attn.v_proj.weight", dev, dtypes.float32)
+        q_u8 = _quantize_to_rdna3_q5k_raw(q_f32, dev)
+        k_u8 = _quantize_to_rdna3_q5k_raw(k_f32, dev)
+        v_u8 = _quantize_to_rdna3_q5k_raw(v_f32, dev)
+        qkv_u8 = Tensor.cat(q_u8, k_u8, v_u8, dim=0).contiguous().realize()
         qkv_proj = _DenseLinear(q5k_linear=_q5k_linear_from_raw(qkv_u8, q_dim + 2 * kv_dim, cfg.hidden_size))
-        kv_proj = _DenseLinear(q5k_linear=_q5k_linear_from_raw(kv_u8, 2 * kv_dim, cfg.hidden_size))
+        if commit_q8:
+          k_q8 = _quantize_to_ggml_q8_0_raw(k_f32, dev)
+          v_q8 = _quantize_to_ggml_q8_0_raw(v_f32, dev)
+          kv_q8 = Tensor.cat(k_q8, v_q8, dim=0).contiguous().realize()
+          kv_proj = _DenseLinear(q8_linear=_q8_linear_from_raw(kv_q8, 2 * kv_dim, cfg.hidden_size))
+        else:
+          kv_u8 = Tensor.cat(k_u8, v_u8, dim=0).contiguous().realize()
+          kv_proj = _DenseLinear(q5k_linear=_q5k_linear_from_raw(kv_u8, 2 * kv_dim, cfg.hidden_size))
         head.vram_weight_bytes += qkv_proj.nbytes + kv_proj.nbytes
       elif eff_wd == "q8":
         q_u8 = _quantize_to_ggml_q8_0_raw(_read_tensor(f"{p}.self_attn.q_proj.weight", dev, dtypes.float32), dev)

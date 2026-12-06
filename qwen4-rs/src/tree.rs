@@ -1120,24 +1120,41 @@ where
             }
 
             // Reject `v`: exact residual `p_cur(x) <- norm(max(0, p_cur(x) - q_j(x)))`
+            let mut next_p: Vec<(u32, f64)> = Vec::with_capacity(p_cur.len());
             let mut r_sum = 0.0f64;
-            for (tok, pv) in p_cur.iter_mut() {
-                let q_x = if excluded.contains(tok) {
+            for &(tok, pv) in &p_cur {
+                let q_x = if excluded.contains(&tok) {
                     0.0
                 } else {
                     q_u.iter()
-                        .find(|&&(qt, _)| qt == *tok)
+                        .find(|&&(qt, _)| qt == tok)
                         .map(|&(_, qv)| qv / z)
                         .unwrap_or(0.0)
                 };
-                let diff = (*pv - q_x).max(0.0);
-                *pv = diff;
+                let diff = (pv - q_x).max(0.0);
+                next_p.push((tok, diff));
                 r_sum += diff;
             }
             if r_sum > 1e-12 {
                 let inv = 1.0 / r_sum;
-                for entry in &mut p_cur {
+                for entry in &mut next_p {
                     entry.1 *= inv;
+                }
+                p_cur = next_p;
+            } else {
+                // Numerical edge case (p_cur <= q_j everywhere due to FP32 rounding): preserve
+                // positive non-rejected mass rather than zeroing p_cur!
+                let mut rem = 0.0f64;
+                for &(tok, pv) in &p_cur {
+                    if tok != c_j && pv > 0.0 {
+                        rem += pv;
+                    }
+                }
+                if rem > 1e-12 {
+                    let inv = 1.0 / rem;
+                    for (tok, pv) in p_cur.iter_mut() {
+                        *pv = if *tok == c_j { 0.0 } else { *pv * inv };
+                    }
                 }
             }
             z = (z - q_raw).max(0.0);

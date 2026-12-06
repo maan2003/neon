@@ -683,16 +683,53 @@ static inline DEVICE_FN float dot32_q4_x_b128(
   return (a0 + a1) * scale + bias * xsum;
 }
 
-struct RawIQ3XXS { unsigned short d; u2_a2 qs; unsigned int sc_word; };
+static inline DEVICE_FN float dot32_q4_x_lds_s4(
+    const unsigned int q4[8], const h2_t* xh, float xsum, float scale, float bias) {
+  const u4_a4* xp = (const u4_a4*)xh;
+  float a0 = 0.0f;
+  {
+    u4_a4 x0 = xp[0];
+    a0 = fdot2_u32(__builtin_amdgcn_perm(0x64006400u, q4[0], 0x05010500u), x0[0], a0);
+    a0 = fdot2_u32(__builtin_amdgcn_perm(0x64006400u, q4[0], 0x05030502u), x0[1], a0);
+    a0 = fdot2_u32(__builtin_amdgcn_perm(0x64006400u, q4[1], 0x05010500u), x0[2], a0);
+    a0 = fdot2_u32(__builtin_amdgcn_perm(0x64006400u, q4[1], 0x05030502u), x0[3], a0);
+  }
+  {
+    u4_a4 x1 = xp[1];
+    a0 = fdot2_u32(__builtin_amdgcn_perm(0x64006400u, q4[2], 0x05010500u), x1[0], a0);
+    a0 = fdot2_u32(__builtin_amdgcn_perm(0x64006400u, q4[2], 0x05030502u), x1[1], a0);
+    a0 = fdot2_u32(__builtin_amdgcn_perm(0x64006400u, q4[3], 0x05010500u), x1[2], a0);
+    a0 = fdot2_u32(__builtin_amdgcn_perm(0x64006400u, q4[3], 0x05030502u), x1[3], a0);
+  }
+  {
+    u4_a4 x2 = xp[2];
+    a0 = fdot2_u32(__builtin_amdgcn_perm(0x64006400u, q4[4], 0x05010500u), x2[0], a0);
+    a0 = fdot2_u32(__builtin_amdgcn_perm(0x64006400u, q4[4], 0x05030502u), x2[1], a0);
+    a0 = fdot2_u32(__builtin_amdgcn_perm(0x64006400u, q4[5], 0x05010500u), x2[2], a0);
+    a0 = fdot2_u32(__builtin_amdgcn_perm(0x64006400u, q4[5], 0x05030502u), x2[3], a0);
+  }
+  {
+    u4_a4 x3 = xp[3];
+    a0 = fdot2_u32(__builtin_amdgcn_perm(0x64006400u, q4[6], 0x05010500u), x3[0], a0);
+    a0 = fdot2_u32(__builtin_amdgcn_perm(0x64006400u, q4[6], 0x05030502u), x3[1], a0);
+    a0 = fdot2_u32(__builtin_amdgcn_perm(0x64006400u, q4[7], 0x05010500u), x3[2], a0);
+    a0 = fdot2_u32(__builtin_amdgcn_perm(0x64006400u, q4[7], 0x05030502u), x3[3], a0);
+  }
+  return a0 * scale + bias * xsum;
+}
+
+struct RawIQ3XXS { unsigned int d; u2_a2 qs; unsigned int sc_word; };
 static inline DEVICE_FN RawIQ3XXS load_raw_iq3xxs(const unsigned char* blk_ptr, int t) {
   RawIQ3XXS r;
-  r.d       = *((const unsigned short*)(blk_ptr));
+  r.d       = *((const u1_a2*)(blk_ptr));
   r.qs      = *((const u2_a2*)(blk_ptr + 2 + t * 8));
   r.sc_word = *((const u1_a2*)(blk_ptr + 66 + t * 4));
   return r;
 }
 static inline DEVICE_FN void dequant_raw_iq3xxs(const RawIQ3XXS& r, const u2_a4* lds_lut, h2_t w_h2[16], float* out_scale) {
-  *out_scale = (float)(__builtin_bit_cast(half, r.d)) * ((float)(r.sc_word >> 28) + 0.5f) * 32.0f;
+  unsigned int d32 = r.d;
+  asm("" : "+v"(d32));
+  *out_scale = (float)(__builtin_bit_cast(half, (unsigned short)(d32 & 0xFFFFu))) * ((float)(r.sc_word >> 28) + 0.5f) * 32.0f;
   #pragma unroll
   for (int g = 0; g < 4; g++) {
     unsigned int idx7 = (r.sc_word >> (g * 7)) & 127u;
@@ -710,10 +747,10 @@ static inline DEVICE_FN void dequant_raw_iq3xxs(const RawIQ3XXS& r, const u2_a4*
   }
 }
 
-struct RawIQ3S { unsigned short d; u2_a2 qs; unsigned char qh; unsigned int signs; unsigned char sc; };
+struct RawIQ3S { unsigned int d; u2_a2 qs; unsigned int qh; unsigned int signs; unsigned int sc; };
 static inline DEVICE_FN RawIQ3S load_raw_iq3s(const unsigned char* blk_ptr, int t) {
   RawIQ3S r;
-  r.d     = *((const unsigned short*)(blk_ptr));
+  r.d     = *((const u1_a2*)(blk_ptr));
   r.qs    = *((const u2_a2*)(blk_ptr + 2 + t * 8));
   r.qh    = blk_ptr[66 + t];
   r.signs = *((const u1_a2*)(blk_ptr + 74 + t * 4));
@@ -721,8 +758,10 @@ static inline DEVICE_FN RawIQ3S load_raw_iq3s(const unsigned char* blk_ptr, int 
   return r;
 }
 static inline DEVICE_FN void dequant_raw_iq3s(const RawIQ3S& r, int t, const unsigned int* lds_lut512, unsigned int q4[8], float* out_scale, float* out_bias) {
+  unsigned int d32 = r.d;
+  asm("" : "+v"(d32));
   unsigned int sc4 = (r.sc >> ((t & 1) * 4)) & 15u;
-  float sc = (float)(__builtin_bit_cast(half, r.d)) * (float)(1u + (sc4 << 1));
+  float sc = (float)(__builtin_bit_cast(half, (unsigned short)(d32 & 0xFFFFu))) * (float)(1u + (sc4 << 1));
   *out_scale = sc; *out_bias = -1152.0f * sc;
   #pragma unroll
   for (int k = 0; k < 8; k++) {
@@ -794,7 +833,7 @@ def _gen_dedup_tn_helper(n_tok: int) -> str:
     return """
 struct DedupTableT4 {
   int u_exp[32];
-  int u_s[4][32];
+  signed char u_s[4][32];
   int u_cnt;
 };
 
@@ -823,15 +862,15 @@ static inline DEVICE_FN void dedup_sel_t4_wave0(const int* __restrict__ sel, int
   if (is_first) {
     unsigned int u = __builtin_amdgcn_mbcnt_lo(mask, 0u);
     dt->u_exp[u] = e;
-    dt->u_s[0][u] = s0; dt->u_s[1][u] = s1; dt->u_s[2][u] = s2; dt->u_s[3][u] = s3;
+    dt->u_s[0][u] = (signed char)s0; dt->u_s[1][u] = (signed char)s1; dt->u_s[2][u] = (signed char)s2; dt->u_s[3][u] = (signed char)s3;
   }
   if (lane == 0) dt->u_cnt = __builtin_popcount(mask);
 }
 """
   # T in (5, 6, 7, 8): 2-pass Wave32 register-only parallel ballot dedup (slots 0..31 in e0, 32..n_slots_tot-1 in e1)!
-  # Slot indices are in [-1, 63] -> signed char u_s saves 1.5 KB LDS at T=8 (772 B vs 2308 B)!
+  # Slot indices are in [-1, 63] -> signed char u_s saves 1.5 KB LDS!
   rem = n_slots_tot - 32
-  s_type = "signed char" if n_tok >= 7 else "int"
+  s_type = "signed char"
   s_inits0 = "\n  ".join(f"int s0_{k} = (tk0 == {k}) ? lane : -1;" for k in range(min(4, n_tok))) + "\n  " + "\n  ".join(f"int s0_{k} = -1;" for k in range(4, n_tok))
   s_inits1 = "\n  ".join(f"int s1_{k} = (tk1 == {k}) ? (32 + lane) : -1;" for k in range(4, n_tok))
   s_upd0_a = " ".join(f"else if (jtk == {k} && s0_{k} < 0) s0_{k} = j;" for k in range(1, min(4, n_tok)))
@@ -946,69 +985,120 @@ def _gen_fused_gu_swiglu_tn(
     dq_stmt = "unsigned int q4[8]; float sc, bi; dequant_raw_q4k({raw}, t, q4, &sc, &bi);"
     dot_h = lambda k, acc, sx_expr, xs_expr: f"if (s{k} >= 0) {acc} += dot32_q4_x_b128(q4, {sx_expr}, {xs_expr}, sc, bi);"
 
-  # Fast Path A (half_sx=True): 8..16 KB sx_h (kh=0 then kh=1) -> LDS <= 20.3 KB (3 WGs/WGP @ T=8!), V<=96, 0 spills!
-  if half_sx:
-    single_u = (y_slices >= n_tok * 8)
-    if n_tok == 4 and (rows_per_wave == 1 or qtype == 18):
+  # Fast Path A (half_sx=True): 8..16 KB sx_h (kh=0 then kh=1) + fused DPP xsum + unrolled r2 ping-pong -> ZERO vmcnt(0) on weights & V <= 64!
+  if half_sx or (use_half_sx is None and n_tok in (4, 6)):
+    eff_r = 2 if (not packed_route and rows_per_wave == 1 and out_features == 512) else rows_per_wave
+    eff_y = 8 if (not packed_route and rows_per_wave == 1 and out_features == 512) else y_slices
+    eff_n_wg_x = out_features // (waves_per_wg * eff_r)
+    single_u = (eff_y >= n_tok * 8)
+    if n_tok == 4 and qtype != 21:
       wpe_attr = " __attribute__((amdgpu_waves_per_eu(16, 16)))"
-    elif n_tok == 4 and rows_per_wave == 2:
-      wpe_attr = " __attribute__((amdgpu_waves_per_eu(12, 12)))"
-    else:
+    elif n_tok == 6 and qtype == 18:
+      wpe_attr = " __attribute__((amdgpu_waves_per_eu(16, 16)))"
+    elif n_tok >= 7 and qtype == 21:
       wpe_attr = ""
+    else:
+      wpe_attr = " __attribute__((amdgpu_waves_per_eu(12, 12)))"
     u_var = "gidx1" if single_u else "u"
     s_loads = "\n    ".join(f"int s{k} = WAVE_UNIFORM((int)dt.u_s[{k}][{u_var}]);" for k in range(n_tok))
-    x_active_loads = "\n      ".join(
-      (f"if (s{k} >= 0) {{ *((u2_a4*)(&sx_h[{k} * 512 + tid * 2])) = *((const u2_a4*)(((const h2_t*)x) + {k} * 1024 + kh * 512 + tid * 2)); }}"
-       if in_fp16 else
-       f"if (s{k} >= 0) {{ float4 v = *((const float4*)(x + {k} * 2048 + x_off)); sx_h[{k} * 512 + tid * 2] = pack_f2_h2(v.x, v.y); sx_h[{k} * 512 + tid * 2 + 1] = pack_f2_h2(v.z, v.w); }}")
-      for k in range(n_tok)
-    )
-    use_lds_xsum = need_xsum and (n_tok >= 7)
+    use_lds_xsum = need_xsum
     xsum_lds_decl = f"SHARED_MEM float xsum_lds[{n_tok}][32];" if use_lds_xsum else ""
     if use_lds_xsum:
-      # 1 wave per token computes xsum in parallel into 1 KB LDS -> saves 8 VGPRs (keeps rpw=2 <= 96 VGPRs, 0 spills!)
-      xsum_code = f"""
-      if (wave < {n_tok} && WAVE_UNIFORM((int)dt.u_s[wave][{u_var}]) >= 0) {{
-        float st = 0.0f;
-        const u4_a4* p0 = (const u4_a4*)(&sx_h[wave * 512 + lane * 16]);
-        #pragma unroll
-        for (int i = 0; i < 4; i++) {{
-          u4_a4 a0 = p0[i];
-          st = fdot2_u32(0x3c003c00u, a0[0], fdot2_u32(0x3c003c00u, a0[1], fdot2_u32(0x3c003c00u, a0[2], fdot2_u32(0x3c003c00u, a0[3], st))));
-        }}
-        xsum_lds[wave][lane] = st;
-      }}
-      WG_BARRIER();"""
+      dpp_xsum_tail = lambda k, h0, h1: (
+        f"float xs = fdot2_u32(0x3c003c00u, {h0}, fdot2_u32(0x3c003c00u, {h1}, 0.0f)); "
+        f"xs += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, xs), 353, 15, 15, true)); "
+        f"xs += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, xs), 354, 15, 15, true)); "
+        f"xs += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, xs), 356, 15, 15, true)); "
+        f"if ((tid & 7) == 0) xsum_lds[{k}][tid >> 3] = xs;"
+      )
+      x_active_loads = "\n      ".join(
+        (f"if (s{k} >= 0) {{ u2_a4 vv = *((const u2_a4*)(((const h2_t*)x) + {k} * 1024 + kh * 512 + tid * 2)); *((u2_a4*)(&sx_h[{k} * 512 + tid * 2])) = vv; {dpp_xsum_tail(k, 'vv.x', 'vv.y')} }}"
+         if in_fp16 else
+         f"if (s{k} >= 0) {{ float4 v = *((const float4*)(x + {k} * 2048 + x_off)); h2_t h0 = pack_f2_h2(v.x, v.y), h1 = pack_f2_h2(v.z, v.w); sx_h[{k} * 512 + tid * 2] = h0; sx_h[{k} * 512 + tid * 2 + 1] = h1; {dpp_xsum_tail(k, 'h0', 'h1')} }}")
+        for k in range(n_tok)
+      )
       xs_arg = lambda k: f"xsum_lds[{k}][lane]"
-    elif need_xsum:
-      active_cond = " || ".join(f"(tk == {k} && s{k} >= 0)" for k in range(n_tok))
-      xsum_code = f"""
-      float xsum[{n_tok}];
-      #pragma unroll
-      for (int tk = 0; tk < {n_tok}; tk++) {{
-        float st = 0.0f;
-        if ({active_cond}) {{
-          const u4_a4* p0 = (const u4_a4*)(&sx_h[tk * 512 + lane * 16]);
-          #pragma unroll
-          for (int i = 0; i < 4; i++) {{
-            u4_a4 a0 = p0[i];
-            st = fdot2_u32(0x3c003c00u, a0[0], fdot2_u32(0x3c003c00u, a0[1], fdot2_u32(0x3c003c00u, a0[2], fdot2_u32(0x3c003c00u, a0[3], st))));
-          }}
-        }}
-        xsum[tk] = st;
-      }}"""
-      xs_arg = lambda k: f"xsum[{k}]"
     else:
-      xsum_code = ""
+      x_active_loads = "\n      ".join(
+        (f"if (s{k} >= 0) {{ *((u2_a4*)(&sx_h[{k} * 512 + tid * 2])) = *((const u2_a4*)(((const h2_t*)x) + {k} * 1024 + kh * 512 + tid * 2)); }}"
+         if in_fp16 else
+         f"if (s{k} >= 0) {{ float4 v = *((const float4*)(x + {k} * 2048 + x_off)); sx_h[{k} * 512 + tid * 2] = pack_f2_h2(v.x, v.y); sx_h[{k} * 512 + tid * 2 + 1] = pack_f2_h2(v.z, v.w); }}")
+        for k in range(n_tok)
+      )
       xs_arg = lambda k: "0.0f"
-    dq_g = "{ " + dq_stmt.format(raw="cur") + " " + " ".join(dot_h(k, f"gacc[ri][{k}]", f"&sx_h[{k} * 512 + lane * 16]", xs_arg(k)) for k in range(n_tok)) + " }"
-    dq_u = "{ " + dq_stmt.format(raw="nxt_u") + " " + " ".join(dot_h(k, f"uacc[ri][{k}]", f"&sx_h[{k} * 512 + lane * 16]", xs_arg(k)) for k in range(n_tok)) + " }"
-    epilogue = "\n      ".join(
-      f"if (s{k} >= 0) {{ float g = wave32_sum(gacc[ri][{k}]), uv = wave32_sum(uacc[ri][{k}]); if (lane == 0) out_act[s{k} * {out_features} + row] = {store_expr}; }}"
-      for k in range(n_tok)
+    g_decls = ", ".join(f"g{k} = 0.0f" for k in range(n_tok))
+    u_decls = ", ".join(f"u{k} = 0.0f" for k in range(n_tok))
+    dot_h_s4 = (
+      (lambda k, acc, sx_expr, xs_expr: f"if (s{k} >= 0) {acc} += dot32_h2_x_b128(wh2, {sx_expr}, sc);")
+      if qtype == 18 else
+      (lambda k, acc, sx_expr, xs_expr: f"if (s{k} >= 0) {acc} += dot32_q4_x_lds_s4(q4, {sx_expr}, {xs_expr}, sc, bi);")
     )
-    u_loop_open = "{" if single_u else f"for (int u = gidx1; u < U; u += {y_slices}) {{"
-    u_tail_bar = "" if single_u else f"if (u + {y_slices} < U) WG_BARRIER();"
+    def mk_dq(raw_name, acc_pfx):
+      return "{ " + dq_stmt.format(raw=raw_name) + " " + " ".join(dot_h_s4(k, f"{acc_pfx}{k}", f"&sx_h[{k} * 512 + lane * 16]", xs_arg(k)) for k in range(n_tok)) + " }"
+    def mk_red_g(ri_expr):
+      return "\n          ".join(
+        f"if (s{k} >= 0) {{ float g = wave32_sum(g{k}); if (lane == 0) {{ if (kh == 0) acc_lds[wave][{ri_expr}][0][{k}] = g; else acc_lds[wave][{ri_expr}][0][{k}] += g; }} }}"
+        for k in range(n_tok)
+      )
+    def mk_red_u(ri_expr, row_expr):
+      return "\n          ".join(
+        f"if (s{k} >= 0) {{ float uv = wave32_sum(u{k}); if (lane == 0) {{ if (kh == 0) acc_lds[wave][{ri_expr}][1][{k}] = uv; else {{ float g = acc_lds[wave][{ri_expr}][0][{k}]; uv += acc_lds[wave][{ri_expr}][1][{k}]; out_act[s{k} * {out_features} + ({row_expr})] = {store_expr}; }} }} }}"
+        for k in range(n_tok)
+      )
+    if eff_r == 2:
+      row_compute = f"""
+      size_t r1_off = r0_off + {row_bytes}u;
+      {raw_t} u0_w = {ld_fn}(W_up + r0_off, t);
+      __builtin_amdgcn_sched_barrier(0);
+      {{
+        float {g_decls};
+        {mk_dq("g0_w", "g")}
+        {mk_red_g("0")}
+      }}
+      {raw_t} g1_w = {ld_fn}(W_gate + r1_off, t);
+      __builtin_amdgcn_sched_barrier(0);
+      {{
+        float {u_decls};
+        {mk_dq("u0_w", "u")}
+        {mk_red_u("0", "row_base")}
+      }}
+      {raw_t} u1_w = {ld_fn}(W_up + r1_off, t);
+      __builtin_amdgcn_sched_barrier(0);
+      {{
+        float {g_decls};
+        {mk_dq("g1_w", "g")}
+        {mk_red_g("1")}
+      }}
+      {{
+        float {u_decls};
+        {mk_dq("u1_w", "u")}
+        {mk_red_u("1", "row_base + 1")}
+      }}"""
+    else:
+      row_compute = f"""
+      #pragma nounroll
+      for (int ri = 0; ri < {eff_r}; ri++) {{
+        int row = row_base + ri;
+        size_t ro = e_off + (size_t)row * {row_bytes}u + blk_off;
+        {raw_t} nxt_u = {ld_fn}(W_up + ro, t);
+        __builtin_amdgcn_sched_barrier(0);
+        {{
+          float {g_decls};
+          {mk_dq("g0_w", "g")}
+          {mk_red_g("ri")}
+        }}
+        if (ri + 1 < {eff_r}) {{
+          g0_w = {ld_fn}(W_gate + ro + {row_bytes}u, t);
+          __builtin_amdgcn_sched_barrier(0);
+        }}
+        {{
+          float {u_decls};
+          {mk_dq("nxt_u", "u")}
+          {mk_red_u("ri", "row")}
+        }}
+      }}"""
+    u_loop_open = "{" if single_u else f"for (int u = gidx1; u < U; u += {eff_y}) {{"
+    u_tail_bar = "" if single_u else f"if (u + {eff_y} < U) WG_BARRIER();"
     body = _gen_dedup_tn_helper(n_tok) + f"""
 GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 256))){wpe_attr} {kname}(
     {out_ctype}* __restrict__ out_act,
@@ -1020,6 +1110,7 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 256))){wpe_attr} {k
   {"const int* __restrict__ sel = (const int* __restrict__)rr;" if packed_route else ""}
   SHARED_MEM DedupTableT{n_tok} dt;
   SHARED_MEM h2_t sx_h[{n_tok} * 512];
+  SHARED_MEM float acc_lds[8][{eff_r}][2][{n_tok}];
   {xsum_lds_decl}
   {lut_decl}
 
@@ -1036,7 +1127,7 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 256))){wpe_attr} {k
   if (gidx1 >= U) return;
 
   {lut_load}
-  int row_base = (gidx0 * {waves_per_wg} + wave) * {rows_per_wave};
+  int row_base = (gidx0 * {waves_per_wg} + wave) * {eff_r};
   int t = lane & 7;
   int blk0 = lane >> 3;
 
@@ -1044,11 +1135,6 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 256))){wpe_attr} {k
     int exp_id = WAVE_UNIFORM(dt.u_exp[{u_var}]);
     {s_loads}
     size_t e_off = (size_t)exp_id * {exp_bytes}u;
-    float gacc[{rows_per_wave}][{n_tok}], uacc[{rows_per_wave}][{n_tok}];
-    #pragma unroll
-    for (int ri = 0; ri < {rows_per_wave}; ri++)
-      #pragma unroll
-      for (int k = 0; k < {n_tok}; k++) {{ gacc[ri][k] = 0.0f; uacc[ri][k] = 0.0f; }}
 
     #pragma nounroll
     for (int kh = 0; kh < 2; kh++) {{
@@ -1056,29 +1142,17 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 256))){wpe_attr} {k
       {x_active_loads}
       unsigned int blk_off = (unsigned int)((kh * 4 + blk0) * {bpb});
       size_t r0_off = e_off + (size_t)row_base * {row_bytes}u + blk_off;
-      {raw_t} cur = {ld_fn}(W_gate + r0_off, t);
+      __builtin_amdgcn_sched_barrier(0);
+      {raw_t} g0_w = {ld_fn}(W_gate + r0_off, t);
       WG_BARRIER();
-      {xsum_code}
-      #pragma unroll
-      for (int ri = 0; ri < {rows_per_wave}; ri++) {{
-        size_t ro = e_off + (size_t)(row_base + ri) * {row_bytes}u + blk_off;
-        {raw_t} nxt_u = {ld_fn}(W_up + ro, t);
-        {dq_g}
-        if (ri + 1 < {rows_per_wave}) cur = {ld_fn}(W_gate + ro + {row_bytes}u, t);
-        {dq_u}
-      }}
+      {row_compute}
       if (kh == 0) WG_BARRIER();
-    }}
-    #pragma unroll
-    for (int ri = 0; ri < {rows_per_wave}; ri++) {{
-      int row = row_base + ri;
-      {epilogue}
     }}
     {u_tail_bar}
   }}
 }}
 """
-    return _HIP_MOE_HELPERS + _HIP_MOE_TN_HELPERS + body, (n_wg_x, y_slices, 1), (32, waves_per_wg, 1), kname
+    return _HIP_MOE_HELPERS + _HIP_MOE_TN_HELPERS + body, (eff_n_wg_x, eff_y, 1), (32, waves_per_wg, 1), kname
 
   # Fast Path B (default for y_slices < 8 on dGPU & APU!):
   # Load 16 KB sx ONCE per WG (ZERO reload per expert!) + shared 1 KB xsum_lds[2][T][32] (parallel across waves 0..T-1!)
@@ -1364,17 +1438,22 @@ def _gen_fused_gu_l0h_tn(
   n_tok: int, qtype: int, n_slots: int, out_features: int = 512, in_features: int = 2048,
   out_fp16: bool = True, waves_per_wg: int = 4, y_slices: int = 4, rows_per_wave: int = 1, packed_route: bool = False,
 ) -> tuple[str, tuple[int, int, int], tuple[int, int, int], str]:
-  """L0-cached f16 X + compact <=4-token dedup Fused MoE GU (ZERO sx in LDS -> 32/32 occ on IQ3_XXS, 24/32 on IQ3_S/IQ4_XS, 0 spills, T=4..8!)."""
+  """Compact <=4-token dedup Fused MoE GU with 8KB cooperative sx_u LDS + unrolled r2 g0/u0/g1/u1 ping-pong (ZERO vmcnt(0) on weights, V<=64, 0 spills, T=4..8!)."""
   assert n_tok in (4, 5, 6, 7, 8) and in_features == 2048 and qtype in (18, 21, 23)
   assert waves_per_wg in (2, 4, 8) and out_features % (waves_per_wg * rows_per_wave) == 0
   qname, bpb, _ = _MOE_GU_QTYPES[qtype]
   row_bytes = (in_features // 256) * bpb
   exp_bytes = out_features * row_bytes
-  n_wg_x = out_features // (waves_per_wg * rows_per_wave)
-  threads_per_wg = 32 * waves_per_wg
   out_ctype = "half" if out_fp16 else "float"
   store_expr = "(half)(fast_silu(g) * uv)" if out_fp16 else "(fast_silu(g) * uv)"
   kname = f"rdna3_moe_gu_l0h_t{n_tok}_{qname}_{'f16' if out_fp16 else 'f32'}_s{n_slots}_w{waves_per_wg}_y{y_slices}_r{rows_per_wave}{'_pk' if packed_route else ''}"
+
+  # Upgrade AMD:0 VRAM geometry to w8, r2, y8 (g=[32,8,1], l=[32,8,1], 256 WGs, 8 waves/WG, 8 concurrent experts!)
+  eff_w = 8 if (not packed_route and out_features == 512) else waves_per_wg
+  eff_r = 2 if (not packed_route and out_features == 512) else rows_per_wave
+  eff_y = 8 if (not packed_route and out_features == 512) else y_slices
+  n_wg_x = out_features // (eff_w * eff_r)
+  threads_per_wg = 32 * eff_w
 
   raw_t = {18: "RawIQ3XXS", 21: "RawIQ3S", 23: "RawIQ4XS"}[qtype]
   ld_fn = {18: "load_raw_iq3xxs", 21: "load_raw_iq3s", 23: "load_raw_iq4xs"}[qtype]
@@ -1391,7 +1470,7 @@ def _gen_fused_gu_l0h_tn(
     lds_lut[li].y = pack_f2_h2((float)((v >> 16) & 255u) * 0.015625f, (float)((v >> 24) & 255u) * 0.015625f);
   }}"""
     dq_stmt = "h2_t wh2[16]; float sc; dequant_raw_iq3xxs({raw}, lds_lut, wh2, &sc);"
-    dot_expr = "dot32_h2_x_b128(wh2, x_h2 + (kj * 1024 + kh * 512 + lane * 16), sc)"
+    dot_j = lambda j, acc: f"{acc}{j} += dot32_h2_x_b128(wh2, &sx_u[{j}][lane * 16], sc);"
   elif qtype == 21:
     lut_decl = "SHARED_MEM unsigned int lds_lut[512];"
     iters_lut = 512 // threads_per_wg
@@ -1399,43 +1478,95 @@ def _gen_fused_gu_l0h_tn(
   #pragma unroll
   for (int i = 0; i < {iters_lut}; i++) lds_lut[i * {threads_per_wg} + tid] = lut[i * {threads_per_wg} + tid];"""
     dq_stmt = "unsigned int q4[8]; float sc, bi; dequant_raw_iq3s({raw}, t, lds_lut, q4, &sc, &bi);"
-    dot_expr = "dot32_q4_x_b128(q4, x_h2 + (kj * 1024 + kh * 512 + lane * 16), xsum[kj * 64 + kh * 32 + lane], sc, bi)"
+    dot_j = lambda j, acc: f"{acc}{j} += dot32_q4_x_lds_s4(q4, &sx_u[{j}][lane * 16], xs_u[{j}][lane], sc, bi);"
   else:
     lut_decl = ""; lut_load = ""
     dq_stmt = "unsigned int q4[8]; float sc, bi; dequant_raw_iq4xs({raw}, t, q4, &sc, &bi);"
-    dot_expr = "dot32_q4_x_b128(q4, x_h2 + (kj * 1024 + kh * 512 + lane * 16), xsum[kj * 64 + kh * 32 + lane], sc, bi)"
-
-  def dq_loop(raw_v: str, acc: str) -> str:
-    return f"""{{
-        {dq_stmt.format(raw=raw_v)}
-        #pragma nounroll
-        for (int j = 0; j < mc; j++) {{
-          int kj = WAVE_UNIFORM((int)((s4 >> (j * 8)) & 255u)) >> 3;
-          float dv = {dot_expr};
-          if (j == 0) {acc}0 += dv; else if (j == 1) {acc}1 += dv; else if (j == 2) {acc}2 += dv; else {acc}3 += dv;
-        }}
-      }}"""
+    dot_j = lambda j, acc: f"{acc}{j} += dot32_q4_x_lds_s4(q4, &sx_u[{j}][lane * 16], xs_u[{j}][lane], sc, bi);"
 
   xs_param = "\n    const float* __restrict__ xsum," if need_xsum else ""
-  row_loop_hdr = f"#pragma nounroll\n    for (int ri = 0; ri < {rows_per_wave}; ri++) {{" if rows_per_wave > 1 else "{ int ri = 0;"
-  if rows_per_wave > 1:
-    kh1_pref = f"""if (ri + 1 < {rows_per_wave}) {{
-          ro_cur += {row_bytes}u;
-          cur = {ld_fn}(W_gate + ro_cur + b0_off, t);
-        }} else if (u + {y_slices} < U) {{
-          int e_nxt = WAVE_UNIFORM((int)dt.u_exp[u + {y_slices}]);
-          ro_cur = (size_t)e_nxt * {exp_bytes}u + (size_t)row_base * {row_bytes}u;
-          cur = {ld_fn}(W_gate + ro_cur + b0_off, t);
-        }}"""
-  else:
-    kh1_pref = f"""if (u + {y_slices} < U) {{
-          int e_nxt = WAVE_UNIFORM((int)dt.u_exp[u + {y_slices}]);
-          ro_cur = (size_t)e_nxt * {exp_bytes}u + (size_t)row_base * {row_bytes}u;
-          cur = {ld_fn}(W_gate + ro_cur + b0_off, t);
+  xs_decl = "SHARED_MEM float xs_u[4][32];" if need_xsum else ""
+  xs_load = """if (wave < mc) {
+        int kw = (wave == 0) ? k0 : ((wave == 1) ? k1 : ((wave == 2) ? k2 : k3));
+        xs_u[wave][lane] = xsum[kw * 64 + kh * 32 + lane];
+      }""" if need_xsum else ""
+
+  def mk_dq(raw_v: str, acc: str) -> str:
+    return f"""{{
+          {dq_stmt.format(raw=raw_v)}
+          {dot_j(0, acc)}
+          if (mc > 1) {dot_j(1, acc)}
+          if (mc > 2) {dot_j(2, acc)}
+          if (mc > 3) {dot_j(3, acc)}
         }}"""
 
+  def mk_red_g(ri_s: str) -> str:
+    return f"""{{ float g = wave32_sum(g0); if (lane == 0) {{ if (kh == 0) acc_lds[wave][{ri_s}][0][0] = g; else acc_lds[wave][{ri_s}][0][0] += g; }} }}
+        if (mc > 1) {{ float g = wave32_sum(g1); if (lane == 0) {{ if (kh == 0) acc_lds[wave][{ri_s}][0][1] = g; else acc_lds[wave][{ri_s}][0][1] += g; }} }}
+        if (mc > 2) {{ float g = wave32_sum(g2); if (lane == 0) {{ if (kh == 0) acc_lds[wave][{ri_s}][0][2] = g; else acc_lds[wave][{ri_s}][0][2] += g; }} }}
+        if (mc > 3) {{ float g = wave32_sum(g3); if (lane == 0) {{ if (kh == 0) acc_lds[wave][{ri_s}][0][3] = g; else acc_lds[wave][{ri_s}][0][3] += g; }} }}"""
+
+  def mk_red_u(ri_s: str, row_s: str) -> str:
+    return f"""{{ float uv = wave32_sum(u0); if (lane == 0) {{ if (kh == 0) acc_lds[wave][{ri_s}][1][0] = uv; else {{ float g = acc_lds[wave][{ri_s}][0][0]; uv += acc_lds[wave][{ri_s}][1][0]; out_act[s0 * {out_features} + ({row_s})] = {store_expr}; }} }} }}
+        if (mc > 1) {{ float uv = wave32_sum(u1); if (lane == 0) {{ if (kh == 0) acc_lds[wave][{ri_s}][1][1] = uv; else {{ float g = acc_lds[wave][{ri_s}][0][1]; uv += acc_lds[wave][{ri_s}][1][1]; out_act[s1 * {out_features} + ({row_s})] = {store_expr}; }} }} }}
+        if (mc > 2) {{ float uv = wave32_sum(u2); if (lane == 0) {{ if (kh == 0) acc_lds[wave][{ri_s}][1][2] = uv; else {{ float g = acc_lds[wave][{ri_s}][0][2]; uv += acc_lds[wave][{ri_s}][1][2]; out_act[s2 * {out_features} + ({row_s})] = {store_expr}; }} }} }}
+        if (mc > 3) {{ float uv = wave32_sum(u3); if (lane == 0) {{ if (kh == 0) acc_lds[wave][{ri_s}][1][3] = uv; else {{ float g = acc_lds[wave][{ri_s}][0][3]; uv += acc_lds[wave][{ri_s}][1][3]; out_act[s3 * {out_features} + ({row_s})] = {store_expr}; }} }} }}"""
+
+  # Cooperative sx_u[j][512] load (256 threads => 1x u2_a4 per thread per active token; if threads_per_wg < 256, loop)
+  sx_iters = 256 // threads_per_wg
+  sx_load_one = lambda j, kj: (
+    f"*((u2_a4*)(&sx_u[{j}][tid * 2])) = *((const u2_a4*)(x_h2 + {kj} * 1024 + kh * 512 + tid * 2));"
+    if sx_iters == 1 else
+    f"for (int si = 0; si < {sx_iters}; si++) {{ int ti = si * {threads_per_wg} + tid; *((u2_a4*)(&sx_u[{j}][ti * 2])) = *((const u2_a4*)(x_h2 + {kj} * 1024 + kh * 512 + ti * 2)); }}"
+  )
+
+  if eff_r == 2:
+    row_compute = f"""
+      size_t r1_off = r0_off + {row_bytes}u;
+      {raw_t} u0_w = {ld_fn}(W_up + r0_off, t);
+      __builtin_amdgcn_sched_barrier(0);
+      {{
+        float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+        {mk_dq("g0_w", "g")}
+        {mk_red_g("0")}
+      }}
+      {raw_t} g1_w = {ld_fn}(W_gate + r1_off, t);
+      __builtin_amdgcn_sched_barrier(0);
+      {{
+        float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+        {mk_dq("u0_w", "u")}
+        {mk_red_u("0", "row_base")}
+      }}
+      {raw_t} u1_w = {ld_fn}(W_up + r1_off, t);
+      __builtin_amdgcn_sched_barrier(0);
+      {{
+        float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+        {mk_dq("g1_w", "g")}
+        {mk_red_g("1")}
+      }}
+      {{
+        float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+        {mk_dq("u1_w", "u")}
+        {mk_red_u("1", "row_base + 1")}
+      }}"""
+  else:
+    row_compute = f"""
+      {raw_t} u0_w = {ld_fn}(W_up + r0_off, t);
+      __builtin_amdgcn_sched_barrier(0);
+      {{
+        float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+        {mk_dq("g0_w", "g")}
+        {mk_red_g("0")}
+      }}
+      {{
+        float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+        {mk_dq("u0_w", "u")}
+        {mk_red_u("0", "row_base")}
+      }}"""
+
+  l0h_wpe = " __attribute__((amdgpu_waves_per_eu(10, 10)))" if qtype == 21 else " __attribute__((amdgpu_waves_per_eu(12, 12)))"
   body = _gen_dedup_compact4_helper(n_tok) + f"""
-GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {threads_per_wg}))) {kname}(
+GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {threads_per_wg}))){l0h_wpe} {kname}(
     {out_ctype}* __restrict__ out_act,
     const unsigned char* __restrict__ W_gate,
     const unsigned char* __restrict__ W_up,
@@ -1444,6 +1575,9 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {threads_per_wg})))
     const unsigned int* __restrict__ lut) {{
   {"const int* __restrict__ sel = (const int* __restrict__)rr;" if packed_route else ""}
   SHARED_MEM DedupCompact dt;
+  SHARED_MEM h2_t sx_u[4][512];
+  SHARED_MEM float acc_lds[{eff_w}][{eff_r}][2][4];
+  {xs_decl}
   {lut_decl}
 
   int gidx0 = (int)__ockl_get_group_id(0);
@@ -1459,45 +1593,39 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {threads_per_wg})))
   int U = WAVE_UNIFORM(dt.u_cnt);
   if (gidx1 >= U) return;
 
-  int row_base = (gidx0 * {waves_per_wg} + wave) * {rows_per_wave};
+  int row_base = (gidx0 * {eff_w} + wave) * {eff_r};
   int t = lane & 7;
   int blk0 = lane >> 3;
-  unsigned int b0_off = (unsigned int)(blk0 * {bpb});
-  unsigned int b1_off = (unsigned int)((4 + blk0) * {bpb});
-  int e0 = WAVE_UNIFORM((int)dt.u_exp[gidx1]);
-  size_t ro_cur = (size_t)e0 * {exp_bytes}u + (size_t)row_base * {row_bytes}u;
-  {raw_t} cur = {ld_fn}(W_gate + ro_cur + b0_off, t);
 
   #pragma nounroll
-  for (int u = gidx1; u < U; u += {y_slices}) {{
+  for (int u = gidx1; u < U; u += {eff_y}) {{
+    int exp_id = WAVE_UNIFORM((int)dt.u_exp[u]);
     int mc = WAVE_UNIFORM((int)dt.u_m[u]);
     unsigned int s4 = (unsigned int)WAVE_UNIFORM((int)dt.u_s4[u]);
-    {row_loop_hdr}
-      int row = row_base + ri;
-      float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
-      float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
-      #pragma nounroll
-      for (int kh = 0; kh < 2; kh++) {{
-        unsigned int bo = (kh == 0) ? b0_off : b1_off;
-        {raw_t} nxt = {ld_fn}(W_up + ro_cur + bo, t);
-        {dq_loop("cur", "g")}
-        if (kh == 0) {{
-          cur = {ld_fn}(W_gate + ro_cur + b1_off, t);
-        }} else {{
-          {kh1_pref}
-        }}
-        {dq_loop("nxt", "u")}
-      }}
-      int s0 = (int)(s4 & 255u), s1 = (int)((s4 >> 8) & 255u), s2 = (int)((s4 >> 16) & 255u), s3 = (int)(s4 >> 24);
-      {{ float g = wave32_sum(g0), uv = wave32_sum(u0); if (lane == 0) out_act[s0 * {out_features} + row] = {store_expr}; }}
-      if (mc > 1) {{ float g = wave32_sum(g1), uv = wave32_sum(u1); if (lane == 0) out_act[s1 * {out_features} + row] = {store_expr}; }}
-      if (mc > 2) {{ float g = wave32_sum(g2), uv = wave32_sum(u2); if (lane == 0) out_act[s2 * {out_features} + row] = {store_expr}; }}
-      if (mc > 3) {{ float g = wave32_sum(g3), uv = wave32_sum(u3); if (lane == 0) out_act[s3 * {out_features} + row] = {store_expr}; }}
+    int s0 = (int)(s4 & 255u), s1 = (int)((s4 >> 8) & 255u), s2 = (int)((s4 >> 16) & 255u), s3 = (int)(s4 >> 24);
+    int k0 = s0 >> 3, k1 = s1 >> 3, k2 = s2 >> 3, k3 = s3 >> 3;
+    size_t e_off = (size_t)exp_id * {exp_bytes}u;
+
+    #pragma nounroll
+    for (int kh = 0; kh < 2; kh++) {{
+      {sx_load_one(0, "k0")}
+      if (mc > 1) {{ {sx_load_one(1, "k1")} }}
+      if (mc > 2) {{ {sx_load_one(2, "k2")} }}
+      if (mc > 3) {{ {sx_load_one(3, "k3")} }}
+      {xs_load}
+      unsigned int blk_off = (unsigned int)((kh * 4 + blk0) * {bpb});
+      size_t r0_off = e_off + (size_t)row_base * {row_bytes}u + blk_off;
+      __builtin_amdgcn_sched_barrier(0);
+      {raw_t} g0_w = {ld_fn}(W_gate + r0_off, t);
+      WG_BARRIER();
+      {row_compute}
+      if (kh == 0) WG_BARRIER();
     }}
+    if (u + {eff_y} < U) WG_BARRIER();
   }}
 }}
 """
-  return _HIP_MOE_HELPERS + _HIP_MOE_TN_HELPERS + body, (n_wg_x, y_slices, 1), (32, waves_per_wg, 1), kname
+  return _HIP_MOE_HELPERS + _HIP_MOE_TN_HELPERS + body, (n_wg_x, eff_y, 1), (32, eff_w, 1), kname
 
 
 
@@ -1880,11 +2008,13 @@ def _gen_fused_down_reduce_tn(
   qname, bpb, _ = _MOE_DN_QTYPES[qtype]
   row_bytes = (in_features // 256) * bpb
   exp_bytes = out_features * row_bytes
-  rows_per_wg = waves_per_wg * 2 * rows_per_hw
-  n_wg_x = out_features // rows_per_wg
-  threads_per_wg = 32 * waves_per_wg
   r_sfx = f"_r{rows_per_hw}" if rows_per_hw > 1 else ""
   kname = f"rdna3_moe_dn_t{n_tok}_{qname}_{'f16' if in_fp16 else 'f32'}_s{n_slots}_w{waves_per_wg}{r_sfx}{'_pk' if packed_route else ''}{'_of16' if out_fp16 else ''}"
+  # Upgrade AMD:0 VRAM w2_r1 -> w8_r1 (128 WGs x 8 waves = 1024 waves, 64 waves/WGP @ T=4, 4-way parallel sa load, 2x unrolled r0/r1 ping-pong!)
+  eff_w = 8 if (in_fp16 and not packed_route and waves_per_wg == 2 and rows_per_hw == 1 and out_features % 16 == 0) else waves_per_wg
+  rows_per_wg = eff_w * 2 * rows_per_hw
+  n_wg_x = out_features // rows_per_wg
+  threads_per_wg = 32 * eff_w
   out_ctype = "half" if out_fp16 else "float"
   act_ctype = "half" if in_fp16 else "float"
 
@@ -1938,19 +2068,170 @@ static inline DEVICE_FN float load_act32_and_dot(
   return dot32_q4_x(q4, xh, xs, sc, bi);
 }"""
 
-  s_loads = "\n      ".join(f"int s{k} = WAVE_UNIFORM((int)dt.u_s[{k}][u]);" for k in range(n_tok))
+  def mk_s_loads(u_expr: str) -> str:
+    return "\n      ".join(f"int s{k} = WAVE_UNIFORM((int)dt.u_s[{k}][{u_expr}]);" for k in range(n_tok))
+  s_loads = mk_s_loads("u")
   lut_after = f"{lut_load}\n  WG_BARRIER();" if lut_load else ""
-  if rows_per_hw == 1:
-    wpe_attr = ""
-    out_decls = ", ".join(f"out{k} = 0.0f" for k in range(n_tok))
-    zero_lines = " ".join(f"out[{k} * {out_features} + row] = ({out_ctype})0.0f;" for k in range(n_tok))
-    dot_loops = "\n      ".join(
-      f"if (s{k} >= 0) {{ float p{k} = probs[s{k}]; out{k} += p{k} * load_act32_and_dot(q4, act + s{k} * {in_features}, lane16, sc, bi); }}"
-      for k in range(n_tok)
-    )
-    red_lines = "\n  ".join(f"float r{k} = halfwave16_sum(out{k});" for k in range(n_tok))
-    st_lines = "\n    ".join(f"out[{k} * {out_features} + row] = ({out_ctype})r{k};" for k in range(n_tok))
-    main_compute = f"""
+
+  if in_fp16:
+    # Parallel multi-group cooperative LDS act[512] + probs + xsum[16] loader (4-way @ w8, 2-way @ w4, 1-way @ w2)!
+    sa_decls = f"""SHARED_MEM h2_t sa[{n_tok}][256];
+  SHARED_MEM float s_xsum[{n_tok}][16];
+  SHARED_MEM float sp[{n_tok}];"""
+    n_grps = eff_w // 2  # 4 @ w8, 2 @ w4, 1 @ w2
+    def mk_sa_load_block(u_expr: str) -> str:
+      if n_grps >= 2:
+        passes = []
+        for base in range(0, n_tok, n_grps):
+          rem = n_tok - base
+          cond = "" if rem >= n_grps else f"if (grp < {rem}) "
+          k_expr = "grp" if base == 0 else f"(grp + {base})"
+          passes.append(f"""{cond}{{
+        int kk = {k_expr};
+        int sk = WAVE_UNIFORM((int)dt.u_s[kk][{u_expr}]);
+        if (sk >= 0) {{
+          u4_a4 v = ((const u4_a4*)(act + sk * {in_features}))[ltid];
+          ((u4_a4*)sa[kk])[ltid] = v;
+          float xs = fdot2_u32(0x3c003c00u, v[0], fdot2_u32(0x3c003c00u, v[1], fdot2_u32(0x3c003c00u, v[2], fdot2_u32(0x3c003c00u, v[3], 0.0f))));
+          xs += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, xs), 353, 15, 15, true));
+          xs += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, xs), 354, 15, 15, true));
+          if ((ltid & 3) == 0) s_xsum[kk][ltid >> 2] = xs;
+          if (ltid == 0) sp[kk] = probs[sk];
+        }}
+      }}""")
+        return "\n      ".join(passes) + "\n    WG_BARRIER();"
+      else:
+        per_k = "\n      ".join(
+          f"""if (s{k} >= 0) {{
+        u4_a4 v = ((const u4_a4*)(act + s{k} * {in_features}))[tid];
+        ((u4_a4*)sa[{k}])[tid] = v;
+        float xs = fdot2_u32(0x3c003c00u, v[0], fdot2_u32(0x3c003c00u, v[1], fdot2_u32(0x3c003c00u, v[2], fdot2_u32(0x3c003c00u, v[3], 0.0f))));
+        xs += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, xs), 353, 15, 15, true));
+        xs += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, xs), 354, 15, 15, true));
+        if ((tid & 3) == 0) s_xsum[{k}][tid >> 2] = xs;
+        if (tid == 0) sp[{k}] = probs[s{k}];
+      }}"""
+          for k in range(n_tok)
+        )
+        return f"""if (tid < 64) {{
+      {per_k}
+    }}
+    WG_BARRIER();"""
+
+    grp_init = "int grp = WAVE_UNIFORM(wave >> 1);\n  int ltid = ((wave & 1) << 5) | lane;" if n_grps >= 2 else ""
+    if rows_per_hw == 1:
+      wpe_attr = " __attribute__((amdgpu_waves_per_eu(16, 16)))"
+      out_decls = ", ".join(f"out{k} = 0.0f" for k in range(n_tok))
+      zero_lines = " ".join(f"out[{k} * {out_features} + row] = ({out_ctype})0.0f;" for k in range(n_tok))
+      dot_loops = "\n      ".join(
+        f"if (s{k} >= 0) out{k} += sp[{k}] * dot32_q4_x_lds_s4(q4, &sa[{k}][lane16 * 16], s_xsum[{k}][lane16], sc, bi);"
+        for k in range(n_tok)
+      )
+      red_lines = "\n  ".join(f"float r{k} = halfwave16_sum(out{k});" for k in range(n_tok))
+      st_lines = "\n    ".join(f"out[{k} * {out_features} + row] = ({out_ctype})r{k};" for k in range(n_tok))
+      main_compute = f"""
+  int row = gidx0 * {rows_per_wg} + wave * 2 + half_w;
+  int U = WAVE_UNIFORM(dt.u_cnt);
+  if (U == 0) {{
+    if (lane16 == 0) {{ {zero_lines} }}
+    return;
+  }}
+  {grp_init}
+  {lut_after}
+  float {out_decls};
+  unsigned int row_blk_off = (unsigned int)(row * {row_bytes} + blk * {bpb});
+  int e0 = WAVE_UNIFORM(dt.u_exp[0]);
+  {raw_t} w0 = {ld_fn}(W_down + (size_t)e0 * {exp_bytes}u + row_blk_off, t);
+  #pragma nounroll
+  for (int u = 0; u < U; u += 2) {{
+    {mk_sa_load_block("u")}
+    int e_n1 = WAVE_UNIFORM(dt.u_exp[(u + 1 < U) ? (u + 1) : u]);
+    {raw_t} w1 = {ld_fn}(W_down + (size_t)e_n1 * {exp_bytes}u + row_blk_off, t);
+    __builtin_amdgcn_sched_barrier(0);
+    {{
+      {mk_s_loads("u")}
+      {dq_tpl.format(raw="w0")}
+      {dot_loops}
+    }}
+    if (u + 1 >= U) break;
+    WG_BARRIER();
+    {mk_sa_load_block("u + 1")}
+    int e_n2 = WAVE_UNIFORM(dt.u_exp[(u + 2 < U) ? (u + 2) : (u + 1)]);
+    w0 = {ld_fn}(W_down + (size_t)e_n2 * {exp_bytes}u + row_blk_off, t);
+    __builtin_amdgcn_sched_barrier(0);
+    {{
+      {mk_s_loads("u + 1")}
+      {dq_tpl.format(raw="w1")}
+      {dot_loops}
+    }}
+    if (u + 2 < U) WG_BARRIER();
+  }}
+  {red_lines}
+  if (lane16 == 0) {{
+    {st_lines}
+  }}"""
+    else:
+      # rows_per_hw == 2: 2-way parallel LDS sa/sp/s_xsum + clamped unconditional row0/row1/u+1 W_down prefetch (ZERO vmcnt(0) on weights!)
+      wpe_attr = " __attribute__((amdgpu_waves_per_eu(16, 16)))" if n_tok == 4 else " __attribute__((amdgpu_waves_per_eu(12, 12)))"
+      out_decls0 = ", ".join(f"o0_{k} = 0.0f" for k in range(n_tok))
+      out_decls1 = ", ".join(f"o1_{k} = 0.0f" for k in range(n_tok))
+      zero_lines = " ".join(f"out[{k} * {out_features} + row0] = ({out_ctype})0.0f; out[{k} * {out_features} + row0 + 1] = ({out_ctype})0.0f;" for k in range(n_tok))
+      dot0 = "\n        ".join(f"if (s{k} >= 0) o0_{k} += sp[{k}] * dot32_q4_x_lds_s4(q4, &sa[{k}][lane16 * 16], s_xsum[{k}][lane16], sc, bi);" for k in range(n_tok))
+      dot1 = "\n        ".join(f"if (s{k} >= 0) o1_{k} += sp[{k}] * dot32_q4_x_lds_s4(q4, &sa[{k}][lane16 * 16], s_xsum[{k}][lane16], sc, bi);" for k in range(n_tok))
+      red_lines = "\n  ".join(f"o0_{k} = halfwave16_sum(o0_{k}); o1_{k} = halfwave16_sum(o1_{k});" for k in range(n_tok))
+      st_lines = "\n    ".join(f"out[{k} * {out_features} + row0] = ({out_ctype})o0_{k}; out[{k} * {out_features} + row0 + 1] = ({out_ctype})o1_{k};" for k in range(n_tok))
+      main_compute = f"""
+  int row0 = gidx0 * {rows_per_wg} + (wave * 2 + half_w) * 2;
+  int U = WAVE_UNIFORM(dt.u_cnt);
+  if (U == 0) {{
+    if (lane16 == 0) {{ {zero_lines} }}
+    return;
+  }}
+  {grp_init}
+  {lut_after}
+  float {out_decls0};
+  float {out_decls1};
+  unsigned int row0_off = (unsigned int)(row0 * {row_bytes} + blk * {bpb});
+  int e_cur = WAVE_UNIFORM(dt.u_exp[0]);
+  const unsigned char* bp = W_down + (size_t)e_cur * {exp_bytes}u + row0_off;
+  {raw_t} cur = {ld_fn}(bp, t);
+  #pragma nounroll
+  for (int u = 0; u < U; u++) {{
+    {mk_sa_load_block("u")}
+    {raw_t} nxt1 = {ld_fn}(bp + {row_bytes}u, t);
+    __builtin_amdgcn_sched_barrier(0);
+    {s_loads}
+    {{
+      {dq_tpl.format(raw="cur")}
+      {dot0}
+    }}
+    int e_nxt = WAVE_UNIFORM(dt.u_exp[(u + 1 < U) ? (u + 1) : u]);
+    bp = W_down + (size_t)e_nxt * {exp_bytes}u + row0_off;
+    cur = {ld_fn}(bp, t);
+    __builtin_amdgcn_sched_barrier(0);
+    {{
+      {dq_tpl.format(raw="nxt1")}
+      {dot1}
+    }}
+    if (u + 1 < U) WG_BARRIER();
+  }}
+  {red_lines}
+  if (lane16 == 0) {{
+    {st_lines}
+  }}"""
+  else:
+    sa_decls = ""
+    if rows_per_hw == 1:
+      wpe_attr = ""
+      out_decls = ", ".join(f"out{k} = 0.0f" for k in range(n_tok))
+      zero_lines = " ".join(f"out[{k} * {out_features} + row] = ({out_ctype})0.0f;" for k in range(n_tok))
+      dot_loops = "\n      ".join(
+        f"if (s{k} >= 0) {{ float p{k} = probs[s{k}]; out{k} += p{k} * load_act32_and_dot(q4, act + s{k} * {in_features}, lane16, sc, bi); }}"
+        for k in range(n_tok)
+      )
+      red_lines = "\n  ".join(f"float r{k} = halfwave16_sum(out{k});" for k in range(n_tok))
+      st_lines = "\n    ".join(f"out[{k} * {out_features} + row] = ({out_ctype})r{k};" for k in range(n_tok))
+      main_compute = f"""
   int row = gidx0 * {rows_per_wg} + wave * 2 + half_w;
   int U = WAVE_UNIFORM(dt.u_cnt);
   if (U == 0) {{
@@ -1978,17 +2259,16 @@ static inline DEVICE_FN float load_act32_and_dot(
   if (lane16 == 0) {{
     {st_lines}
   }}"""
-  else:
-    # rows_per_hw == 2: 2 rows per half-wave (128 WGs for w=4 -> ZERO wave-2 tail!), sequential row0->row1->(u+1, row0) pipelined!
-    wpe_attr = " __attribute__((amdgpu_waves_per_eu(16, 16)))" if n_tok == 4 else ""
-    out_decls0 = ", ".join(f"o0_{k} = 0.0f" for k in range(n_tok))
-    out_decls1 = ", ".join(f"o1_{k} = 0.0f" for k in range(n_tok))
-    zero_lines = " ".join(f"out[{k} * {out_features} + row0] = ({out_ctype})0.0f; out[{k} * {out_features} + row0 + 1] = ({out_ctype})0.0f;" for k in range(n_tok))
-    dot0 = "\n        ".join(f"if (s{k} >= 0) o0_{k} += probs[s{k}] * load_act32_and_dot(q4, act + s{k} * {in_features}, lane16, sc, bi);" for k in range(n_tok))
-    dot1 = "\n        ".join(f"if (s{k} >= 0) o1_{k} += probs[s{k}] * load_act32_and_dot(q4, act + s{k} * {in_features}, lane16, sc, bi);" for k in range(n_tok))
-    red_lines = "\n  ".join(f"o0_{k} = halfwave16_sum(o0_{k}); o1_{k} = halfwave16_sum(o1_{k});" for k in range(n_tok))
-    st_lines = "\n    ".join(f"out[{k} * {out_features} + row0] = ({out_ctype})o0_{k}; out[{k} * {out_features} + row0 + 1] = ({out_ctype})o1_{k};" for k in range(n_tok))
-    main_compute = f"""
+    else:
+      wpe_attr = " __attribute__((amdgpu_waves_per_eu(16, 16)))" if n_tok == 4 else ""
+      out_decls0 = ", ".join(f"o0_{k} = 0.0f" for k in range(n_tok))
+      out_decls1 = ", ".join(f"o1_{k} = 0.0f" for k in range(n_tok))
+      zero_lines = " ".join(f"out[{k} * {out_features} + row0] = ({out_ctype})0.0f; out[{k} * {out_features} + row0 + 1] = ({out_ctype})0.0f;" for k in range(n_tok))
+      dot0 = "\n        ".join(f"if (s{k} >= 0) o0_{k} += probs[s{k}] * load_act32_and_dot(q4, act + s{k} * {in_features}, lane16, sc, bi);" for k in range(n_tok))
+      dot1 = "\n        ".join(f"if (s{k} >= 0) o1_{k} += probs[s{k}] * load_act32_and_dot(q4, act + s{k} * {in_features}, lane16, sc, bi);" for k in range(n_tok))
+      red_lines = "\n  ".join(f"o0_{k} = halfwave16_sum(o0_{k}); o1_{k} = halfwave16_sum(o1_{k});" for k in range(n_tok))
+      st_lines = "\n    ".join(f"out[{k} * {out_features} + row0] = ({out_ctype})o0_{k}; out[{k} * {out_features} + row0 + 1] = ({out_ctype})o1_{k};" for k in range(n_tok))
+      main_compute = f"""
   int row0 = gidx0 * {rows_per_wg} + (wave * 2 + half_w) * 2;
   int U = WAVE_UNIFORM(dt.u_cnt);
   if (U == 0) {{
@@ -2036,6 +2316,7 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {threads_per_wg})))
     const unsigned int* __restrict__ lut) {{
   {f"const int* __restrict__ sel = (const int* __restrict__)rr;\n  const float* __restrict__ probs = (const float* __restrict__)(rr + {n_tok * 8});" if packed_route else ""}
   SHARED_MEM DedupTableT{n_tok} dt;
+  {sa_decls}
   {lut_decl}
 
   int gidx0 = (int)__ockl_get_group_id(0);
@@ -2053,7 +2334,7 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {threads_per_wg})))
 {main_compute}
 }}
 """
-  return _HIP_MOE_HELPERS + _HIP_MOE_TN_HELPERS + body, (n_wg_x, 1, 1), (32, waves_per_wg, 1), kname
+  return _HIP_MOE_HELPERS + _HIP_MOE_TN_HELPERS + body, (n_wg_x, 1, 1), (32, eff_w, 1), kname
 
 
 @functools.cache

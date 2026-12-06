@@ -515,6 +515,7 @@ def _gen_amd_gdn_conv_qkv_tree(
   w_is_f16: bool = False,
   save_win: bool = True,
   pos_off: int = 0,
+  repeat_interleave: bool = False,
 ) -> tuple[str, tuple[int, int, int], tuple[int, int, int], str]:
   """Tree-aware GDN width-4 Conv1D + SiLU + L2-norm Q/K + saved_conv_win (reads `tree_meta[0]`)."""
   assert 1 <= T <= 8 and head_dim % 32 == 0 and num_v_heads % num_k_heads == 0 and K_conv == 4
@@ -527,7 +528,10 @@ def _gen_amd_gdn_conv_qkv_tree(
   w_ctype = "half" if w_is_f16 else "float"
   tag = "f16" if w_is_f16 else "f32"
   off_tag = f"_o{pos_off}" if pos_off else ""
-  kname = f"amd_gdn_conv_qkv_tree_T{T}_H{num_v_heads}_{tag}{'_sw' if save_win else ''}{off_tag}"
+  ri_tag = "_ri" if repeat_interleave else ""
+  q_h_expr = f"(hq * {rep} + r)" if repeat_interleave else f"(hq + r * {num_k_heads})"
+  k_h_expr = f"(hk * {rep} + r)" if repeat_interleave else f"(hk + r * {num_k_heads})"
+  kname = f"amd_gdn_conv_qkv_tree_T{T}_H{num_v_heads}_{tag}{'_sw' if save_win else ''}{off_tag}{ri_tag}"
   q_scale_lit = f"{head_dim ** -0.5:.9e}f"
 
   sw_param = "float* __restrict__ saved_win,\n    " if save_win else ""
@@ -613,7 +617,7 @@ extern "C" __attribute__((global)) void __attribute__((amdgpu_flat_work_group_si
         const float qv = co[t][kr] * inv_l2[t] * {q_scale_lit};
         #pragma unroll
         for (int r = 0; r < {rep}; ++r) {{
-          q_out[(((size_t)(hq + r * {num_k_heads}) * {T} + t) * {head_dim}) + d] = qv;
+          q_out[(((size_t){q_h_expr} * {T} + t) * {head_dim}) + d] = qv;
         }}
       }}
     }}
@@ -627,7 +631,7 @@ extern "C" __attribute__((global)) void __attribute__((amdgpu_flat_work_group_si
         const float kv = co[t][kr] * inv_l2[t];
         #pragma unroll
         for (int r = 0; r < {rep}; ++r) {{
-          k_out[(((size_t)(hk + r * {num_k_heads}) * {T} + t) * {head_dim}) + d] = kv;
+          k_out[(((size_t){k_h_expr} * {T} + t) * {head_dim}) + d] = kv;
         }}
       }}
     }}
@@ -1657,6 +1661,7 @@ def run_amd_gdn_conv_qkv_tree(
   *,
   saved_k: Tensor | None = None,
   saved_v: Tensor | None = None,
+  repeat_interleave: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor, UOp]:
   """Run tree-aware GDN conv1d+SiLU+L2norm; writes `saved_k`/`saved_v` directly when provided."""
   B, T, qkv_stride = (int(s) for s in qkv_gate.shape)
@@ -1672,6 +1677,7 @@ def run_amd_gdn_conv_qkv_tree(
   src, gsize, lsize, kname = _gen_amd_gdn_conv_qkv_tree(
     T=T, K_conv=K_conv, num_k_heads=num_k_heads, num_v_heads=num_v_heads,
     head_dim=head_dim, qkv_stride=qkv_stride, w_is_f16=w_is_f16, save_win=save_win, pos_off=pos_off,
+    repeat_interleave=repeat_interleave,
   )
   q_out = Tensor.empty(B, num_v_heads, T, head_dim, dtype=dtypes.float32, device=dev)
   k_out = saved_k if saved_k is not None else Tensor.empty(B, num_v_heads, T, head_dim, dtype=dtypes.float32, device=dev)

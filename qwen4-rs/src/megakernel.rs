@@ -1571,6 +1571,7 @@ mod tests {
     #[test]
     fn test_hsaco_kd_and_zero_spill() {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("megakernel/build");
+        if !dir.is_dir() { return; }
         let specs = [
             ("megakernel_t3.hsaco", 36u32, 1024u32),
             ("megakernel_t3_cached.hsaco", 36, 1024),

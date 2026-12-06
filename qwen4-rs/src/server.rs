@@ -20,13 +20,343 @@ use crate::chat::{
 use crate::engine::{GenerateConfig, Qwen4RustEngine};
 use crate::json::{self, Json};
 use crate::tokenizer::{Qwen4Tokenizer, StreamUtf8Decoder};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Unified stream abstraction for both TCP (`TcpStream`) and Unix domain sockets (`UnixStream`).
+pub trait ClientStream: Read + Write + AsRawFd + Send + Sized + 'static {
+    fn try_clone_stream(&self) -> std::io::Result<Self>;
+    fn set_read_timeout_opt(&self, dur: Option<Duration>) -> std::io::Result<()>;
+    fn set_write_timeout_opt(&self, dur: Option<Duration>) -> std::io::Result<()>;
+    fn set_low_latency(&self);
+    fn peer_label(&self) -> String;
+}
+
+impl ClientStream for TcpStream {
+    fn try_clone_stream(&self) -> std::io::Result<Self> {
+        self.try_clone()
+    }
+    fn set_read_timeout_opt(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        self.set_read_timeout(dur)
+    }
+    fn set_write_timeout_opt(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        self.set_write_timeout(dur)
+    }
+    fn set_low_latency(&self) {
+        let _ = self.set_nodelay(true);
+    }
+    fn peer_label(&self) -> String {
+        self.peer_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|_| "tcp".to_string())
+    }
+}
+
+impl ClientStream for UnixStream {
+    fn try_clone_stream(&self) -> std::io::Result<Self> {
+        self.try_clone()
+    }
+    fn set_read_timeout_opt(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        self.set_read_timeout(dur)
+    }
+    fn set_write_timeout_opt(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        self.set_write_timeout(dur)
+    }
+    fn set_low_latency(&self) {}
+    fn peer_label(&self) -> String {
+        "unix".to_string()
+    }
+}
+
+/// Detect whether `bind_addr` specifies a Unix domain socket (`unix:///path`, `/path`, or `./path`).
+pub fn parse_unix_socket_path(bind_addr: &str) -> Option<PathBuf> {
+    if let Some(rest) = bind_addr.strip_prefix("unix://") {
+        if !rest.is_empty() {
+            return Some(PathBuf::from(rest));
+        }
+        return None;
+    }
+    if bind_addr.starts_with('/') || bind_addr.starts_with('.') {
+        return Some(PathBuf::from(bind_addr));
+    }
+    None
+}
+
+/// RAII guard that removes a bound Unix domain socket file on clean shutdown / drop.
+struct UnixSocketGuard(PathBuf);
+
+impl Drop for UnixSocketGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_shutdown_signal(_sig: std::os::raw::c_int) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+fn install_shutdown_signal_handlers() {
+    SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+    #[cfg(unix)]
+    unsafe {
+        const SIGINT: std::os::raw::c_int = 2;
+        const SIGTERM: std::os::raw::c_int = 15;
+        unsafe extern "C" {
+            fn signal(
+                sig: std::os::raw::c_int,
+                handler: extern "C" fn(std::os::raw::c_int),
+            ) -> usize;
+        }
+        let _ = signal(SIGINT, handle_shutdown_signal);
+        let _ = signal(SIGTERM, handle_shutdown_signal);
+    }
+}
+
+/// Idle-aware AMD GPU DPM performance-level controller (`high` during active inference,
+/// automatically restored to `auto` after `idle_dur` of inactivity AND on clean shutdown/drop!).
+struct DpmInner {
+    path: PathBuf,
+    idle_ms: u64,
+    start: Instant,
+    active_requests: AtomicUsize,
+    last_active_ms: AtomicU64,
+    is_high: AtomicBool,
+    stop: AtomicBool,
+    write_mu: Mutex<()>,
+}
+
+pub struct DpmController {
+    inner: Arc<DpmInner>,
+    watchdog: Mutex<Option<JoinHandle<()>>>,
+}
+
+pub struct DpmRequestGuard {
+    inner: Arc<DpmInner>,
+}
+
+impl Drop for DpmRequestGuard {
+    fn drop(&mut self) {
+        let now_ms = self.inner.start.elapsed().as_millis() as u64;
+        self.inner.last_active_ms.store(now_ms, Ordering::Release);
+        self.inner.active_requests.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn write_dpm_level(path: &Path, level: &str) -> Result<(), String> {
+    let payload = format!("{}\n", level);
+    if std::fs::write(path, payload.as_bytes()).is_ok() {
+        return Ok(());
+    }
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| format!("non-UTF8 DPM path {:?}", path))?;
+    let mut child = Command::new("sudo")
+        .args(["-n", "tee", path_str])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn sudo -n tee {}: {}", path_str, e))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(payload.as_bytes());
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("wait sudo -n tee {}: {}", path_str, e))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("sudo -n tee {} exited with {}", path_str, status))
+    }
+}
+
+impl DpmController {
+    pub fn new(path: PathBuf, idle_secs: u64) -> Arc<Self> {
+        Self::new_with_poll(
+            path,
+            Duration::from_secs(idle_secs.max(1)),
+            Duration::from_secs(1),
+        )
+    }
+
+    pub fn new_with_poll(path: PathBuf, idle_dur: Duration, poll_dur: Duration) -> Arc<Self> {
+        let inner = Arc::new(DpmInner {
+            path,
+            idle_ms: idle_dur.as_millis().max(1) as u64,
+            start: Instant::now(),
+            active_requests: AtomicUsize::new(0),
+            last_active_ms: AtomicU64::new(0),
+            is_high: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            write_mu: Mutex::new(()),
+        });
+        let wd_inner = Arc::clone(&inner);
+        let handle = std::thread::spawn(move || {
+            let idle_secs_lbl = (wd_inner.idle_ms as f64 / 1000.0).round() as u64;
+            while !wd_inner.stop.load(Ordering::Acquire) {
+                std::thread::sleep(poll_dur);
+                if wd_inner.stop.load(Ordering::Acquire) {
+                    break;
+                }
+                if wd_inner.active_requests.load(Ordering::Acquire) == 0
+                    && wd_inner.is_high.load(Ordering::Acquire)
+                {
+                    let now_ms = wd_inner.start.elapsed().as_millis() as u64;
+                    let last_ms = wd_inner.last_active_ms.load(Ordering::Acquire);
+                    if now_ms.saturating_sub(last_ms) >= wd_inner.idle_ms {
+                        let _g = wd_inner.write_mu.lock().unwrap();
+                        if wd_inner.active_requests.load(Ordering::Acquire) == 0
+                            && wd_inner.is_high.load(Ordering::Acquire)
+                        {
+                            let now2 = wd_inner.start.elapsed().as_millis() as u64;
+                            let last2 = wd_inner.last_active_ms.load(Ordering::Acquire);
+                            if now2.saturating_sub(last2) >= wd_inner.idle_ms {
+                                match write_dpm_level(&wd_inner.path, "auto") {
+                                    Ok(()) => {
+                                        wd_inner.is_high.store(false, Ordering::Release);
+                                        eprintln!("[qwen4-rs dpm] idle {}s -> auto", idle_secs_lbl);
+                                    }
+                                    Err(e) => {
+                                        eprintln!("[qwen4-rs dpm WARN] failed setting auto: {}", e);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Arc::new(Self {
+            inner,
+            watchdog: Mutex::new(Some(handle)),
+        })
+    }
+
+    pub fn begin_request(&self) -> DpmRequestGuard {
+        let now_ms = self.inner.start.elapsed().as_millis() as u64;
+        self.inner.active_requests.fetch_add(1, Ordering::AcqRel);
+        self.inner.last_active_ms.store(now_ms, Ordering::Release);
+        if !self.inner.is_high.load(Ordering::Acquire) {
+            let _g = self.inner.write_mu.lock().unwrap();
+            if !self.inner.is_high.load(Ordering::Acquire) {
+                match write_dpm_level(&self.inner.path, "high") {
+                    Ok(()) => {
+                        self.inner.is_high.store(true, Ordering::Release);
+                        eprintln!("[qwen4-rs dpm] active -> high");
+                    }
+                    Err(e) => {
+                        eprintln!("[qwen4-rs dpm WARN] failed setting high: {}", e);
+                    }
+                }
+            }
+        }
+        DpmRequestGuard {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    pub fn is_high(&self) -> bool {
+        self.inner.is_high.load(Ordering::Acquire)
+    }
+
+    pub fn active_requests(&self) -> usize {
+        self.inner.active_requests.load(Ordering::Acquire)
+    }
+
+    pub fn shutdown(&self) {
+        self.inner.stop.store(true, Ordering::Release);
+        if let Ok(mut wh) = self.watchdog.lock() {
+            if let Some(h) = wh.take() {
+                let _ = h.join();
+            }
+        }
+        let _g = self.inner.write_mu.lock().unwrap();
+        if self.inner.is_high.swap(false, Ordering::AcqRel) {
+            match write_dpm_level(&self.inner.path, "auto") {
+                Ok(()) => eprintln!("[qwen4-rs dpm] shutdown -> auto"),
+                Err(e) => eprintln!("[qwen4-rs dpm WARN] shutdown auto failed: {}", e),
+            }
+        } else {
+            let _ = write_dpm_level(&self.inner.path, "auto");
+        }
+    }
+}
+
+impl Drop for DpmController {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Non-blocking `< 1 us` check whether a TCP or Unix socket peer has closed/reset the connection (`Ctrl-C` / cancel).
+/// Catches disconnects even while the server is silently buffering `<tool_call>` XML, waiting on a
+/// stop sequence, running non-streaming generation, or queued behind another request on `session.lock()`.
+#[cfg(target_os = "linux")]
+pub fn is_peer_disconnected<S: AsRawFd>(stream: &S) -> bool {
+    const MSG_PEEK: std::os::raw::c_int = 0x2;
+    const MSG_DONTWAIT: std::os::raw::c_int = 0x40;
+    const EAGAIN: std::os::raw::c_int = 11;
+    const EINTR: std::os::raw::c_int = 4;
+    unsafe extern "C" {
+        fn recv(
+            sockfd: std::os::raw::c_int,
+            buf: *mut u8,
+            len: usize,
+            flags: std::os::raw::c_int,
+        ) -> isize;
+        fn __errno_location() -> *mut std::os::raw::c_int;
+    }
+    let mut b = 0u8;
+    let rc = unsafe { recv(stream.as_raw_fd(), &mut b as *mut u8, 1, MSG_PEEK | MSG_DONTWAIT) };
+    if rc == 0 {
+        return true; // peer sent FIN / closed Unix socket
+    }
+    if rc < 0 {
+        let e = unsafe { *__errno_location() };
+        return e != EAGAIN && e != EINTR; // ECONNRESET / EPIPE / ENOTCONN / EBADF => disconnected
+    }
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn is_peer_disconnected<S: AsRawFd>(_stream: &S) -> bool {
+    false
+}
+
+pub fn build_health_payload(model_id: &str, drafter: &str, max_context: usize) -> Json {
+    Json::obj(vec![
+        ("status", Json::Str("ok".to_string())),
+        ("model", Json::Str(model_id.to_string())),
+        ("drafter", Json::Str(drafter.to_string())),
+        ("max_context", Json::Int(max_context as i64)),
+    ])
+}
+
+pub fn build_usage_payload(prompt_tokens: usize, completion_tokens: usize, cached_tokens: usize) -> Json {
+    Json::obj(vec![
+        ("prompt_tokens", Json::Int(prompt_tokens as i64)),
+        ("completion_tokens", Json::Int(completion_tokens as i64)),
+        ("total_tokens", Json::Int((prompt_tokens + completion_tokens) as i64)),
+        (
+            "prompt_tokens_details",
+            Json::obj(vec![("cached_tokens", Json::Int(cached_tokens as i64))]),
+        ),
+    ])
+}
+
 
 #[derive(Debug, Clone, Default)]
 pub struct ChatTemplateOptions {
@@ -52,8 +382,13 @@ pub struct ServerConfig {
     pub tree_verify_modes: Option<Vec<usize>>,
     pub pld_enabled: bool,
     pub pld_ngram: usize,
+    pub pld_min_ngram: usize,
+    pub pld_confirmed_3gram: bool,
+    pub pld_k7_min_mlen: usize,
     pub adaptive_moe_swaps: bool,
     pub warmup_tokens: usize,
+    pub dpm_card: Option<PathBuf>,
+    pub dpm_idle_secs: u64,
 }
 
 impl Default for ServerConfig {
@@ -74,8 +409,13 @@ impl Default for ServerConfig {
             tree_verify_modes: None,
             pld_enabled: false,
             pld_ngram: 5,
+            pld_min_ngram: 0,
+            pld_confirmed_3gram: false,
+            pld_k7_min_mlen: 5,
             adaptive_moe_swaps: true,
             warmup_tokens: 0,
+            dpm_card: None,
+            dpm_idle_secs: 30,
         }
     }
 }
@@ -357,8 +697,8 @@ pub fn parse_http_request<R: BufRead>(reader: &mut R) -> Result<Option<HttpReque
     }))
 }
 
-fn write_json_response(
-    stream: &mut TcpStream,
+fn write_json_response<W: Write>(
+    stream: &mut W,
     status: u16,
     reason: &str,
     payload: &Json,
@@ -375,7 +715,7 @@ fn write_json_response(
     stream.flush()
 }
 
-fn write_error_response(stream: &mut TcpStream, status: u16, reason: &str, msg: &str) {
+fn write_error_response<W: Write>(stream: &mut W, status: u16, reason: &str, msg: &str) {
     let payload = Json::obj(vec![(
         "error",
         Json::obj(vec![
@@ -393,7 +733,7 @@ fn write_error_response(stream: &mut TcpStream, status: u16, reason: &str, msg: 
     let _ = write_json_response(stream, status, reason, &payload);
 }
 
-fn write_sse_headers(stream: &mut TcpStream) -> std::io::Result<()> {
+fn write_sse_headers<W: Write>(stream: &mut W) -> std::io::Result<()> {
     let hdr = concat!(
         "HTTP/1.1 200 OK\r\n",
         "Content-Type: text/event-stream; charset=utf-8\r\n",
@@ -590,14 +930,16 @@ struct SharedServer {
     drafter: String,
     created_ts: u64,
     req_counter: AtomicU64,
+    dpm: Option<Arc<DpmController>>,
     session: Mutex<EngineSession>,
 }
 
-fn handle_chat_completions(
+fn handle_chat_completions<S: ClientStream>(
     shared: &Arc<SharedServer>,
     req_body: &[u8],
-    stream: &mut TcpStream,
+    stream: &mut S,
 ) {
+    let _dpm_guard = shared.dpm.as_ref().map(|d| d.begin_request());
     let t_req = Instant::now();
     let body_str = match std::str::from_utf8(req_body) {
         Ok(s) => s,
@@ -705,6 +1047,14 @@ fn handle_chat_completions(
         }
     };
 
+    if is_peer_disconnected(stream) {
+        eprintln!(
+            "[qwen4-rs serve] req=#{} cancelled before prefill (client disconnected while queued)",
+            req_num
+        );
+        return;
+    }
+
     let (prompt_ids, reused, start_pos, full_prompt) = {
         let EngineSession {
             ref engine,
@@ -785,7 +1135,7 @@ fn handle_chat_completions(
         }
     }
 
-    let emit_delta_json = |delta: Json, stream_ref: &mut TcpStream, broken: &mut bool| {
+    let emit_delta_json = |delta: Json, stream_ref: &mut S, broken: &mut bool| {
         if !is_stream || *broken {
             return;
         }
@@ -808,9 +1158,14 @@ fn handle_chat_completions(
         dynamic_k_thresholds: shared.cfg.dynamic_k_thresholds.clone(),
         dynamic_k_streak: shared.cfg.dynamic_k_streak,
         profile_verify: false,
+        profile_draft: false,
+        profile_prefill: false,
         tree_verify_modes: shared.cfg.tree_verify_modes.clone(),
         pld_enabled: shared.cfg.pld_enabled,
         pld_ngram: shared.cfg.pld_ngram,
+        pld_min_ngram: shared.cfg.pld_min_ngram,
+        pld_confirmed_3gram: shared.cfg.pld_confirmed_3gram,
+        pld_k7_min_mlen: shared.cfg.pld_k7_min_mlen,
         adaptive_moe_swaps: shared.cfg.adaptive_moe_swaps,
     };
 
@@ -825,7 +1180,7 @@ fn handle_chat_completions(
                              stop_filter: &mut StopSequenceFilter,
                              hit_stop_str: &mut bool,
                              t_first_delta: &mut Option<f64>,
-                             stream: &mut TcpStream,
+                             stream: &mut S,
                              client_broken: &mut bool| {
         if stop_filter.is_active() {
             if let Some(cs) = d.get_opt("content").and_then(|v| v.as_str().ok()) {
@@ -883,6 +1238,9 @@ fn handle_chat_completions(
                 if hit_stop_str || client_broken {
                     break;
                 }
+            }
+            if !client_broken && is_peer_disconnected(stream) {
+                client_broken = true;
             }
             !hit_stop_tok && !hit_stop_str && !client_broken
         },
@@ -947,7 +1305,9 @@ fn handle_chat_completions(
     }
 
     let wall_s = t_req.elapsed().as_secs_f64();
-    let finish_reason = if !hit_stop_tok && !hit_stop_str && emitted_ids.len() >= max_tokens {
+    let finish_reason = if client_broken {
+        "cancelled"
+    } else if !hit_stop_tok && !hit_stop_str && emitted_ids.len() >= max_tokens {
         "length"
     } else if !parser.calls.is_empty() {
         "tool_calls"
@@ -1001,15 +1361,7 @@ fn handle_chat_completions(
         0.0
     };
 
-    let usage = Json::obj(vec![
-        ("prompt_tokens", Json::Int(prompt_ids.len() as i64)),
-        ("completion_tokens", Json::Int(gen_count as i64)),
-        ("total_tokens", Json::Int((prompt_ids.len() + gen_count) as i64)),
-        (
-            "prompt_tokens_details",
-            Json::obj(vec![("cached_tokens", Json::Int(cached_toks as i64))]),
-        ),
-    ]);
+    let usage = build_usage_payload(prompt_ids.len(), gen_count, cached_toks);
 
     let acc_hist_obj = Json::Object(
         stats
@@ -1155,9 +1507,11 @@ fn handle_chat_completions(
     }
 }
 
-fn handle_connection(shared: Arc<SharedServer>, mut stream: TcpStream) {
-    let _ = stream.set_nodelay(true);
-    let read_clone = match stream.try_clone() {
+fn handle_connection<S: ClientStream>(shared: Arc<SharedServer>, mut stream: S) {
+    stream.set_low_latency();
+    let _ = stream.set_read_timeout_opt(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout_opt(Some(Duration::from_secs(30)));
+    let read_clone = match stream.try_clone_stream() {
         Ok(s) => s,
         Err(_) => return,
     };
@@ -1170,6 +1524,7 @@ fn handle_connection(shared: Arc<SharedServer>, mut stream: TcpStream) {
             return;
         }
     };
+    let _ = stream.set_read_timeout_opt(None);
 
     match (req.method.as_str(), req.path.as_str()) {
         ("OPTIONS", _) => {
@@ -1184,12 +1539,7 @@ fn handle_connection(shared: Arc<SharedServer>, mut stream: TcpStream) {
             let _ = stream.flush();
         }
         ("GET", "/health") | ("GET", "/v1/health") => {
-            let payload = Json::obj(vec![
-                ("status", Json::Str("ok".to_string())),
-                ("model", Json::Str(shared.cfg.model_id.clone())),
-                ("drafter", Json::Str(shared.drafter.clone())),
-                ("max_context", Json::Int(shared.max_context as i64)),
-            ]);
+            let payload = build_health_payload(&shared.cfg.model_id, &shared.drafter, shared.max_context);
             let _ = write_json_response(&mut stream, 200, "OK", &payload);
         }
         ("GET", "/v1/models") | ("GET", "/models") => {
@@ -1263,9 +1613,14 @@ pub fn run_openai_server(mut engine: Qwen4RustEngine, cfg: ServerConfig) -> Resu
             dynamic_k_thresholds: cfg.dynamic_k_thresholds.clone(),
             dynamic_k_streak: cfg.dynamic_k_streak,
             profile_verify: false,
+            profile_draft: false,
+            profile_prefill: false,
             tree_verify_modes: cfg.tree_verify_modes.clone(),
             pld_enabled: cfg.pld_enabled,
             pld_ngram: cfg.pld_ngram,
+            pld_min_ngram: cfg.pld_min_ngram,
+            pld_confirmed_3gram: cfg.pld_confirmed_3gram,
+            pld_k7_min_mlen: cfg.pld_k7_min_mlen,
             adaptive_moe_swaps: cfg.adaptive_moe_swaps,
         };
         let st = engine.generate_with_config(&warm_prompt, cfg.warmup_tokens, false, &warm_cfg)?;
@@ -1280,12 +1635,53 @@ pub fn run_openai_server(mut engine: Qwen4RustEngine, cfg: ServerConfig) -> Resu
         );
     }
 
-    let listener = TcpListener::bind(&cfg.bind_addr)
-        .map_err(|e| format!("bind {}: {}", cfg.bind_addr, e))?;
-    let local_addr = listener
-        .local_addr()
-        .map(|a| a.to_string())
-        .unwrap_or_else(|_| cfg.bind_addr.clone());
+    install_shutdown_signal_handlers();
+
+    let dpm = cfg
+        .dpm_card
+        .as_ref()
+        .map(|p| DpmController::new(p.clone(), cfg.dpm_idle_secs));
+
+    enum BoundListener {
+        Tcp(TcpListener),
+        Unix(UnixListener, UnixSocketGuard),
+    }
+
+    let (listener, local_addr, listen_uri) = if let Some(sock_path) = parse_unix_socket_path(&cfg.bind_addr) {
+        if let Some(parent) = sock_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("create socket parent dir {:?}: {}", parent, e))?;
+            }
+        }
+        if sock_path.exists() {
+            std::fs::remove_file(&sock_path)
+                .map_err(|e| format!("remove stale socket {:?}: {}", sock_path, e))?;
+        }
+        let ul = UnixListener::bind(&sock_path)
+            .map_err(|e| format!("bind unix {:?}: {}", sock_path, e))?;
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod 0600 {:?}: {}", sock_path, e))?;
+        ul.set_nonblocking(true)
+            .map_err(|e| format!("unix set_nonblocking: {}", e))?;
+        let disp = sock_path.display().to_string();
+        (
+            BoundListener::Unix(ul, UnixSocketGuard(sock_path)),
+            format!("unix://{}", disp),
+            format!("unix://{}", disp),
+        )
+    } else {
+        let tl = TcpListener::bind(&cfg.bind_addr)
+            .map_err(|e| format!("bind {}: {}", cfg.bind_addr, e))?;
+        tl.set_nonblocking(true)
+            .map_err(|e| format!("tcp set_nonblocking: {}", e))?;
+        let la = tl
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|_| cfg.bind_addr.clone());
+        let uri = format!("http://{}", la);
+        (BoundListener::Tcp(tl), la, uri)
+    };
 
     let ready_json = Json::obj(vec![
         ("bind", Json::Str(local_addr.clone())),
@@ -1322,8 +1718,8 @@ pub fn run_openai_server(mut engine: Qwen4RustEngine, cfg: ServerConfig) -> Resu
     println!("CHAT_READY {}", ready_json.to_json_compact());
     let _ = std::io::stdout().flush();
     eprintln!(
-        "[qwen4-rs serve] Listening on http://{} (model={}, ctx={}, dyn_k={:?}@{:?} streak={} tree_verify={:?} pld={}(N={}), stop_ids={:?}, ZERO Python!)",
-        local_addr, cfg.model_id, max_context, dyn_k, dyn_thresholds, cfg.dynamic_k_streak, cfg.tree_verify_modes, cfg.pld_enabled, cfg.pld_ngram, stop_ids
+        "[qwen4-rs serve] Listening on {} (model={}, ctx={}, dyn_k={:?}@{:?} streak={} tree_verify={:?} pld={}(N={}), dpm={:?}({}s), stop_ids={:?}, ZERO Python!)",
+        listen_uri, cfg.model_id, max_context, dyn_k, dyn_thresholds, cfg.dynamic_k_streak, cfg.tree_verify_modes, cfg.pld_enabled, cfg.pld_ngram, cfg.dpm_card, cfg.dpm_idle_secs, stop_ids
     );
 
     let shared = Arc::new(SharedServer {
@@ -1332,6 +1728,7 @@ pub fn run_openai_server(mut engine: Qwen4RustEngine, cfg: ServerConfig) -> Resu
         drafter,
         created_ts: unix_now_secs(),
         req_counter: AtomicU64::new(0),
+        dpm: dpm.clone(),
         session: Mutex::new(EngineSession {
             engine,
             prev: None,
@@ -1340,17 +1737,48 @@ pub fn run_openai_server(mut engine: Qwen4RustEngine, cfg: ServerConfig) -> Resu
         }),
     });
 
-    for incoming in listener.incoming() {
-        match incoming {
-            Ok(stream) => {
-                let s = Arc::clone(&shared);
-                std::thread::spawn(move || handle_connection(s, stream));
-            }
-            Err(e) => {
-                eprintln!("[qwen4-rs serve] accept error: {}", e);
-            }
+    while !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+        match &listener {
+            BoundListener::Tcp(tl) => match tl.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let s = Arc::clone(&shared);
+                    std::thread::spawn(move || handle_connection(s, stream));
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    eprintln!("[qwen4-rs serve] tcp accept error: {}", e);
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            },
+            BoundListener::Unix(ul, _) => match ul.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let s = Arc::clone(&shared);
+                    std::thread::spawn(move || handle_connection(s, stream));
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    eprintln!("[qwen4-rs serve] unix accept error: {}", e);
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            },
         }
     }
+
+    eprintln!("[qwen4-rs serve] Shutdown signal received; draining active request & cleaning up...");
+    // Wait for any in-flight GPU inference turn to finish cleanly before exit
+    let _drain = shared.session.lock();
+    if let Some(ref d) = dpm {
+        d.shutdown();
+    }
+    drop(listener); // Unlinks Unix socket via UnixSocketGuard!
     Ok(())
 }
 
@@ -1552,4 +1980,303 @@ mod tests {
         assert_eq!(j.get("object").unwrap().as_str().unwrap(), "chat.completion.chunk");
         assert_eq!(j.get("model").unwrap().as_str().unwrap(), "inkling");
     }
+
+    #[test]
+    fn test_peer_disconnect_detection_and_cancel_callback() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server_sock, _) = listener.accept().unwrap();
+
+        // While client is connected, socket must report connected (false).
+        assert!(!is_peer_disconnected(&server_sock));
+
+        // Simulate mid-stream speculative round callback: client disconnects after round 2!
+        let mut client_opt = Some(client);
+        let mut committed_pos = 100usize;
+        let mut rounds_run = 0usize;
+        for r in 0..20 {
+            rounds_run += 1;
+            committed_pos += 3; // speculative round commits cleanly
+            if r == 1 {
+                // Client hits Ctrl-C / drops TCP socket!
+                drop(client_opt.take());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let keep_going = !is_peer_disconnected(&server_sock);
+            if !keep_going {
+                break;
+            }
+        }
+        assert_eq!(rounds_run, 2, "must stop immediately at end of round when peer disconnects!");
+        assert_eq!(committed_pos, 106, "committed_pos must stay exact at last clean round!");
+        assert!(is_peer_disconnected(&server_sock));
+    }
+
+    #[test]
+    fn test_health_and_usage_prompt_tokens_details_json() {
+        // 1. Verify /health JSON response over real loopback TCP
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h = std::thread::spawn(move || {
+            let (mut srv, _) = listener.accept().unwrap();
+            let payload = build_health_payload("qwen4-35b-exl3", "dflash2", 32768);
+            write_json_response(&mut srv, 200, "OK", &payload).unwrap();
+        });
+        let mut cli = TcpStream::connect(addr).unwrap();
+        let mut resp = String::new();
+        std::io::Read::read_to_string(&mut cli, &mut resp).unwrap();
+        h.join().unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        let body = resp.split("\r\n\r\n").nth(1).unwrap();
+        let hj = json::parse(body).unwrap();
+        assert_eq!(hj.get("status").unwrap().as_str().unwrap(), "ok");
+        assert_eq!(hj.get("model").unwrap().as_str().unwrap(), "qwen4-35b-exl3");
+        assert_eq!(hj.get("max_context").unwrap().as_i64().unwrap(), 32768);
+
+        // 2. Verify OpenAI usage.prompt_tokens_details.cached_tokens in BOTH non-streaming & SSE chunk
+        let u = build_usage_payload(12400, 350, 11800);
+        assert_eq!(u.get("prompt_tokens").unwrap().as_i64().unwrap(), 12400);
+        assert_eq!(u.get("completion_tokens").unwrap().as_i64().unwrap(), 350);
+        assert_eq!(u.get("total_tokens").unwrap().as_i64().unwrap(), 12750);
+        assert_eq!(
+            u.get("prompt_tokens_details")
+                .unwrap()
+                .get("cached_tokens")
+                .unwrap()
+                .as_i64()
+                .unwrap(),
+            11800
+        );
+
+        let sse_u = format_sse_chunk("chatcmpl-u", 1700000001, "qwen4-35b-exl3", None, None, Some(u));
+        let uj = json::parse(&sse_u["data: ".len()..sse_u.len() - 2]).unwrap();
+        assert_eq!(uj.get("choices").unwrap().as_arr().unwrap().len(), 0);
+        assert_eq!(
+            uj.get("usage")
+                .unwrap()
+                .get("prompt_tokens_details")
+                .unwrap()
+                .get("cached_tokens")
+                .unwrap()
+                .as_i64()
+                .unwrap(),
+            11800
+        );
+    }
+
+    #[test]
+    fn test_concurrent_request_queuing_and_dead_waiter_skip() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared_mu = Arc::new(Mutex::new(Vec::<usize>::new()));
+
+        let c1 = TcpStream::connect(addr).unwrap();
+        let (s1, _) = listener.accept().unwrap();
+        let c2 = TcpStream::connect(addr).unwrap();
+        let (s2, _) = listener.accept().unwrap();
+        let c3 = TcpStream::connect(addr).unwrap();
+        let (s3, _) = listener.accept().unwrap();
+
+        // Req #1 holds the engine mutex for 40ms; Req #2 stays live and queues cleanly;
+        // Req #3 disconnects while waiting in the queue and must be skipped without mutating state!
+        let m1 = Arc::clone(&shared_mu);
+        let t1 = std::thread::spawn(move || {
+            let mut g = m1.lock().unwrap();
+            assert!(!is_peer_disconnected(&s1));
+            std::thread::sleep(Duration::from_millis(40));
+            g.push(1);
+        });
+        std::thread::sleep(Duration::from_millis(5));
+        let m2 = Arc::clone(&shared_mu);
+        let t2 = std::thread::spawn(move || {
+            let mut g = m2.lock().unwrap();
+            if !is_peer_disconnected(&s2) {
+                g.push(2);
+            }
+        });
+        let m3 = Arc::clone(&shared_mu);
+        drop(c3); // Req #3 disconnects while queued behind Req #1!
+        let t3 = std::thread::spawn(move || {
+            let mut g = m3.lock().unwrap();
+            if !is_peer_disconnected(&s3) {
+                g.push(3);
+            }
+        });
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+        t3.join().unwrap();
+        drop(c1);
+        drop(c2);
+
+        let log = shared_mu.lock().unwrap();
+        assert_eq!(*log, vec![1, 2], "Req #1 & #2 must serialize cleanly; dead Req #3 must be skipped!");
+    }
+
+    #[test]
+    fn test_unix_socket_health_models_and_peer_disconnect() {
+        assert_eq!(
+            parse_unix_socket_path("unix:///run/user/1000/neon.sock"),
+            Some(PathBuf::from("/run/user/1000/neon.sock"))
+        );
+        assert_eq!(
+            parse_unix_socket_path("/tmp/neon.sock"),
+            Some(PathBuf::from("/tmp/neon.sock"))
+        );
+        assert_eq!(
+            parse_unix_socket_path("./neon.sock"),
+            Some(PathBuf::from("./neon.sock"))
+        );
+        assert_eq!(parse_unix_socket_path("127.0.0.1:8000"), None);
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "qwen4_rs_test_unix_{}_{}.sock",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let ul = UnixListener::bind(&sock_path).unwrap();
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "unix socket must have 0600 permissions");
+        let guard = UnixSocketGuard(sock_path.clone());
+
+        // Spawn a tiny 3-connection mini-handler over UnixStream: /health, /v1/models, and disconnect check!
+        let srv_handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = ul.accept().unwrap();
+                let rc = s.try_clone_stream().unwrap();
+                let mut rdr = BufReader::new(rc);
+                let req = parse_http_request(&mut rdr).unwrap().unwrap();
+                match (req.method.as_str(), req.path.as_str()) {
+                    ("GET", "/health") => {
+                        let p = build_health_payload("qwen4-v15-exl3", "dflash2", 32768);
+                        write_json_response(&mut s, 200, "OK", &p).unwrap();
+                    }
+                    ("GET", "/v1/models") => {
+                        let p = Json::obj(vec![
+                            ("object", Json::Str("list".to_string())),
+                            (
+                                "data",
+                                Json::Array(vec![Json::obj(vec![
+                                    ("id", Json::Str("qwen4-v15-exl3".to_string())),
+                                    ("object", Json::Str("model".to_string())),
+                                ])]),
+                            ),
+                        ]);
+                        write_json_response(&mut s, 200, "OK", &p).unwrap();
+                    }
+                    _ => write_error_response(&mut s, 404, "Not Found", "bad path"),
+                }
+            }
+            // 3rd connection: peer disconnect check on UnixStream!
+            let (s3, _) = ul.accept().unwrap();
+            assert!(!is_peer_disconnected(&s3));
+            let t0 = Instant::now();
+            while !is_peer_disconnected(&s3) && t0.elapsed() < Duration::from_millis(500) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(is_peer_disconnected(&s3), "UnixStream disconnect must be detected!");
+        });
+
+        // 1. GET /health over UnixStream
+        {
+            let mut c = UnixStream::connect(&sock_path).unwrap();
+            c.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+            let mut resp = String::new();
+            c.read_to_string(&mut resp).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+            let body = resp.split("\r\n\r\n").nth(1).unwrap();
+            let hj = json::parse(body).unwrap();
+            assert_eq!(hj.get("status").unwrap().as_str().unwrap(), "ok");
+            assert_eq!(hj.get("model").unwrap().as_str().unwrap(), "qwen4-v15-exl3");
+            assert_eq!(hj.get("max_context").unwrap().as_i64().unwrap(), 32768);
+        }
+        // 2. GET /v1/models over UnixStream
+        {
+            let mut c = UnixStream::connect(&sock_path).unwrap();
+            c.write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+            let mut resp = String::new();
+            c.read_to_string(&mut resp).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+            let body = resp.split("\r\n\r\n").nth(1).unwrap();
+            let mj = json::parse(body).unwrap();
+            assert_eq!(mj.get("object").unwrap().as_str().unwrap(), "list");
+            assert_eq!(
+                mj.get("data").unwrap().as_arr().unwrap()[0]
+                    .get("id")
+                    .unwrap()
+                    .as_str()
+                    .unwrap(),
+                "qwen4-v15-exl3"
+            );
+        }
+        // 3. Connect & drop UnixStream to verify is_peer_disconnected
+        {
+            let c3 = UnixStream::connect(&sock_path).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            drop(c3);
+        }
+
+        srv_handle.join().unwrap();
+        assert!(sock_path.exists());
+        drop(guard);
+        assert!(!sock_path.exists(), "UnixSocketGuard must unlink socket file on drop!");
+    }
+
+    #[test]
+    fn test_dpm_controller_high_idle_auto_and_shutdown() {
+        let tmp_dpm = std::env::temp_dir().join(format!(
+            "qwen4_rs_test_dpm_{}_{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        std::fs::write(&tmp_dpm, b"auto\n").unwrap();
+
+        let dpm = DpmController::new_with_poll(
+            tmp_dpm.clone(),
+            Duration::from_millis(120),
+            Duration::from_millis(25),
+        );
+        assert!(!dpm.is_high());
+        assert_eq!(dpm.active_requests(), 0);
+
+        // Request 1 -> immediately flips to "high"
+        let g1 = dpm.begin_request();
+        assert!(dpm.is_high());
+        assert_eq!(dpm.active_requests(), 1);
+        assert_eq!(std::fs::read_to_string(&tmp_dpm).unwrap().trim(), "high");
+
+        // Overlapping request 2 keeps active > 0 even after g1 drops past idle_dur
+        let g2 = dpm.begin_request();
+        assert_eq!(dpm.active_requests(), 2);
+        drop(g1);
+        assert_eq!(dpm.active_requests(), 1);
+        std::thread::sleep(Duration::from_millis(180));
+        assert!(dpm.is_high(), "must remain high while active request is in flight!");
+        assert_eq!(std::fs::read_to_string(&tmp_dpm).unwrap().trim(), "high");
+
+        // Drop g2 -> after idle_dur (~120ms), watchdog automatically restores "auto"!
+        drop(g2);
+        assert_eq!(dpm.active_requests(), 0);
+        let t0 = Instant::now();
+        while dpm.is_high() && t0.elapsed() < Duration::from_millis(800) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!dpm.is_high(), "watchdog must restore DPM to auto after idle timeout!");
+        assert_eq!(std::fs::read_to_string(&tmp_dpm).unwrap().trim(), "auto");
+
+        // Re-activate -> high, then immediate shutdown() restores "auto" without waiting for idle!
+        let g3 = dpm.begin_request();
+        assert!(dpm.is_high());
+        assert_eq!(std::fs::read_to_string(&tmp_dpm).unwrap().trim(), "high");
+        drop(g3);
+        dpm.shutdown();
+        assert!(!dpm.is_high());
+        assert_eq!(std::fs::read_to_string(&tmp_dpm).unwrap().trim(), "auto");
+
+        let _ = std::fs::remove_file(&tmp_dpm);
+    }
 }
+

@@ -270,8 +270,9 @@ def _make_parallel_reduce_store(T: int, r_expr: str, acc_op: str) -> str:
 # 1. Native T=1..8 Zero-Quant RDNA3 Q8_0 GEMV/GEMM v5 (240+ GB/s, 0/0 spills!)
 #    Supports optional prologue fusion: fuse_mode = "" | "convprep" | "swiglu"
 # =============================================================================
+
 @functools.cache
-def _gen_dflash_q8(
+def _gen_dflash_q4_1(
   out_features: int,
   in_features: int,
   T: int,
@@ -279,6 +280,12 @@ def _gen_dflash_q8(
   nt: bool = False,
   fuse_mode: str = "",
 ):
+  """Native T=1..8 RDNA3 Q4_1 GEMV/GEMM (20 B / 32 weights = 1.70x less DRAM & VRAM than Q8_0!).
+  Block format (20B, 4B-aligned):
+    [0..3]:  half2(d, m)
+    [4..19]: 16B nibbles, byte b packs q[2*b] in low nibble & q[2*b+1] in high nibble (0..15).
+  Dequant: w[i] = d * q[i] + m -> dot = a * d + (m - 1024.0f * d) * xsum via v_perm_b32 + v_dot2acc_f32_f16!
+  """
   assert in_features % 2048 == 0 and 1 <= T <= 8
   assert fuse_mode in ("", "convprep", "swiglu")
   if fuse_mode == "convprep":
@@ -286,28 +293,20 @@ def _gen_dflash_q8(
   elif fuse_mode == "swiglu":
     assert not x_is_f16
   n_blocks = in_features // 32
-  row_bytes = n_blocks * 34
-  # T <= 8 (in_features <= 6144): 16 elems/lane (global_load_b128, total_lanes = in_features // 16).
-  #         i=2048 -> 4 waves c1; i=6144 -> 12 waves c1; i=10240 (T<=6) -> 20 waves c1 (ZERO chunk loop!).
-  #         T=5..8 store precomputed xsum in bank-conflict-free SoA LDS (0/0 spills!).
-  # T >= 7 & in_features >= 10240 (fc commit_decode_t8): 8 elems/lane w20 c2 with precomputed xsum[T] (V<=81, 0/0 spills!).
-  use_w8 = (T >= 7 and in_features >= 10240)
+  row_bytes = n_blocks * 20
+
+  # Keep w4 ([32, 4, 1], 16 elems/lane) for T<=4 & in_features==2048 (avoids w4->w8 regression on gfx1102!).
+  # Use w8 (256 th/WG, 8 elems/lane) for in_features>=6144 (beats w12/w20!) or T>=6 (keeps V<=64 & LDS<=4KB!).
+  use_w8 = (T >= 6) or (in_features >= 6144)
   if not use_w8:
-    if in_features == 2048:
-      waves_per_row, n_chunks = 4, 1
-    elif in_features == 6144:
-      waves_per_row, n_chunks = 12, 1
-    elif in_features == 10240:
-      waves_per_row, n_chunks = 20, 1
-    else:
-      waves_per_row, n_chunks = 4, in_features // 2048
+    waves_per_row, n_chunks = 4, in_features // 2048
   else:
     if in_features == 2048:
       waves_per_row, n_chunks = 8, 1
     elif in_features == 6144:
-      waves_per_row, n_chunks = 24, 1
+      waves_per_row, n_chunks = 8, 3
     elif in_features == 10240:
-      waves_per_row, n_chunks = 20, 2
+      waves_per_row, n_chunks = 8, 5
     else:
       waves_per_row, n_chunks = 8, in_features // 2048
 
@@ -315,14 +314,15 @@ def _gen_dflash_q8(
     rows_per_wg = 16 if out_features >= 2048 else 4
   else:
     rows_per_wg = 8 if out_features >= 2048 else (4 if out_features >= 512 else 2)
+  assert rows_per_wg >= 2 and rows_per_wg % 2 == 0
   n_wg = (out_features + rows_per_wg - 1) // rows_per_wg
   lsize = (32, waves_per_row, 1)
   total_threads = 32 * waves_per_row
   x_ptr_t = "const half*" if x_is_f16 else "const float*"
   ftag = f"_{fuse_mode}" if fuse_mode else ""
   sfx = f"w{waves_per_row}_t{T}_{'h' if x_is_f16 else 'f'}{'_nt' if nt else ''}{ftag}"
-  kname = f"rdna3_df_q8_c{n_chunks}_r{rows_per_wg}_o{out_features}_i{in_features}_{sfx}"
-  w_load_macro = "#define Q8_LOAD(p) __builtin_nontemporal_load(p)" if nt else "#define Q8_LOAD(p) (*(p))"
+  kname = f"rdna3_df_q41_c{n_chunks}_r{rows_per_wg}_o{out_features}_i{in_features}_{sfx}"
+  wpe_attr = " __attribute__((amdgpu_waves_per_eu(16, 16)))" if ((T <= 6 and not (not use_w8 and fuse_mode == "convprep")) or (in_features >= 6144 and T <= 8)) else ""
 
   extra_params = (
     ", const float* __restrict__ coeffs, const float* __restrict__ base0"
@@ -341,30 +341,489 @@ def _gen_dflash_q8(
   epilogue_w_pragma = "#pragma unroll" if waves_per_row <= 8 else "#pragma nounroll"
   num_g = in_features // 16
 
-  def _make_convprep_inplace(n_f4: int) -> str:
-    # t-outer (T-1 -> 0) loads dc0/dc1 ONCE per t (instead of n_h2 times!) and reads base0 as float4!
+  def _make_convprep_fused(n_f4: int) -> str:
+    # Process 2 elems (1 h2_t) at a time -> only 2 float2 loads (4 VGPRs vs 8!) -> w4 T=4 fits V<=64 w/ 0B spills!
+    n_h2 = n_f4 * 2
     return f"""
     int g = elem >> 4;
     #pragma unroll
-    for (int t = {T - 1}; t >= 0; t--) {{
-      const float* cp = coeffs + (size_t)t * {4 * num_g};
-      float dc0 = cp[g];
-      float dc1 = cp[{num_g} + g];
+    for (int i = 0; i < {n_h2}; i++) {{
+      SCHED_BARRIER();
+      float b0_0 = base0[elem + i * 2 + 0], b0_1 = base0[elem + i * 2 + 1];
+      float b1_0 = base0[{in_features} + elem + i * 2 + 0], b1_1 = base0[{in_features} + elem + i * 2 + 1];
+      #pragma unroll
+      for (int t = 0; t < {T}; t++) {{
+        SCHED_BARRIER();
+        const float* cp = coeffs + (size_t)t * {4 * num_g};
+        float dc0 = cp[g];
+        h2_t x0 = *((const h2_t*)(x + (size_t)t * {in_features} + elem + i * 2));
+        float y0 = (b0_0 + dc0) * unpack_h2_lo(x0);
+        float y1 = (b0_1 + dc0) * unpack_h2_hi(x0);
+        if (t > 0) {{
+          float dc1 = cp[{num_g} + g];
+          h2_t x1 = *((const h2_t*)(x + (size_t)(t - 1) * {in_features} + elem + i * 2));
+          y0 += (b1_0 + dc1) * unpack_h2_lo(x1);
+          y1 += (b1_1 + dc1) * unpack_h2_hi(x1);
+        }}
+        xh[t][i] = pack_f2_h2(y0, y1);
+        SCHED_BARRIER();
+      }}
+    }}"""
+
+  def _make_swiglu_load(n_f4: int) -> str:
+    return f"""
+      const float* gp = x + (size_t)t * {2 * in_features} + elem;
+      const float* up = gp + {in_features};
       #pragma unroll
       for (int i = 0; i < {n_f4}; i++) {{
         SCHED_BARRIER();
-        float4 b0v = *((const float4*)(base0 + elem + i * 4));
-        float4 b1v = *((const float4*)(base0 + {in_features} + elem + i * 4));
-        float y0 = (b0v.x + dc0) * unpack_h2_lo(xh[t][2*i]);
-        float y1 = (b0v.y + dc0) * unpack_h2_hi(xh[t][2*i]);
-        float y2 = (b0v.z + dc0) * unpack_h2_lo(xh[t][2*i+1]);
-        float y3 = (b0v.w + dc0) * unpack_h2_hi(xh[t][2*i+1]);
+        float4 gf = *((const float4*)(gp + i * 4));
+        float4 uf = *((const float4*)(up + i * 4));
+        float s0 = (gf.x * __builtin_amdgcn_rcpf(1.0f + fast_expf(-gf.x))) * uf.x;
+        float s1 = (gf.y * __builtin_amdgcn_rcpf(1.0f + fast_expf(-gf.y))) * uf.y;
+        float s2 = (gf.z * __builtin_amdgcn_rcpf(1.0f + fast_expf(-gf.z))) * uf.z;
+        float s3 = (gf.w * __builtin_amdgcn_rcpf(1.0f + fast_expf(-gf.w))) * uf.w;
+        xh[t][2*i]   = pack_f2_h2(s0, s1);
+        xh[t][2*i+1] = pack_f2_h2(s2, s3);
+        SCHED_BARRIER();
+      }}"""
+
+  if not use_w8:
+    # 16 elems/lane (w4 = 128 th/WG): Q41Half16 = u2_a2 q (8B) + uint32 dm (4B) = ONLY 3 VGPRs/row!
+    if fuse_mode == "convprep":
+      x_load_loop = _make_convprep_fused(4)
+    else:
+      if fuse_mode == "swiglu":
+        xb = _make_swiglu_load(4)
+      elif x_is_f16:
+        xb = f"""
+        {x_ptr_t} xp = x + t * {in_features} + elem;
+        u4_a2 xv0 = *((const u4_a2*)(xp));
+        u4_a2 xv1 = *((const u4_a2*)(xp + 8));
+        xh[t][0] = xv0[0]; xh[t][1] = xv0[1]; xh[t][2] = xv0[2]; xh[t][3] = xv0[3];
+        xh[t][4] = xv1[0]; xh[t][5] = xv1[1]; xh[t][6] = xv1[2]; xh[t][7] = xv1[3];"""
+      else:
+        xb = f"""
+        {x_ptr_t} xp = x + t * {in_features} + elem;
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {{
+          float4 fv = *((const float4*)(xp + i * 4));
+          xh[t][2*i]   = pack_f2_h2(fv.x, fv.y);
+          xh[t][2*i+1] = pack_f2_h2(fv.z, fv.w);
+        }}"""
+      x_load_loop = f"""#pragma unroll
+    for (int t = 0; t < {T}; t++) {{
+      {xb}
+    }}"""
+    # Use otf_xsum when convprep & T>=4 to save 4 VGPRs -> keeps w4 convprep V<=64 & LDS=1KB!
+    otf_xsum_w4 = (fuse_mode == "convprep" and T >= 4)
+    if otf_xsum_w4:
+      xsum_decl = ""
+      xsum_calc = ""
+      xsum_rd = (
+        "fdot2_u32(0x3c003c00u, xh[t][7], fdot2_u32(0x3c003c00u, xh[t][6], "
+        "fdot2_u32(0x3c003c00u, xh[t][5], fdot2_u32(0x3c003c00u, xh[t][4], "
+        "fdot2_u32(0x3c003c00u, xh[t][3], fdot2_u32(0x3c003c00u, xh[t][2], "
+        "fdot2_u32(0x3c003c00u, xh[t][1], fdot2_u32(0x3c003c00u, xh[t][0], 0.0f))))))))"
+      )
+    else:
+      xsum_decl = f"float xsum[{T}];"
+      xsum_calc = f"""#pragma unroll
+    for (int t = 0; t < {T}; t++) {{
+      float s = 0.0f;
+      #pragma unroll
+      for (int i = 0; i < 4; i++) {{
+        s = fdot2_u32(0x3c003c00u, xh[t][2*i], fdot2_u32(0x3c003c00u, xh[t][2*i+1], s));
+      }}
+      xsum[t] = s;
+    }}"""
+      xsum_rd = "xsum[t]"
+
+    dots_q41_16_lo = (
+      " ".join(f"a[{t}] = fdot2_u32(h0, xh[{t}][4*j+0], a[{t}]);" for t in range(T)) + " "
+      + " ".join(f"a[{t}] = fdot2_u32(h1, xh[{t}][4*j+1], a[{t}]);" for t in range(T))
+    )
+    dots_q41_16_hi = (
+      " ".join(f"a[{t}] = fdot2_u32(h0, xh[{t}][4*j+2], a[{t}]);" for t in range(T)) + " "
+      + " ".join(f"a[{t}] = fdot2_u32(h1, xh[{t}][4*j+3], a[{t}]);" for t in range(T))
+    )
+    def _comp_q41_16(var: str, r_expr: str) -> str:
+      return f"""
+      float dw = unpack_h2_lo({var}.dm);
+      float mw = unpack_h2_hi({var}.dm);
+      float a[{T}];
+      #pragma unroll
+      for (int t = 0; t < {T}; t++) a[t] = 0.0f;
+      #pragma unroll
+      for (int j = 0; j < 2; j++) {{
+        unsigned int u = {var}.q[j];
+        unsigned int ev = u & 0x0F0F0F0Fu;
+        unsigned int od = (u >> 4) & 0x0F0F0F0Fu;
+        unsigned int p01 = __builtin_amdgcn_perm(od, ev, 0x05010400u);
+        unsigned int h0 = __builtin_amdgcn_perm(0x64006400u, p01, 0x05010500u);
+        unsigned int h1 = __builtin_amdgcn_perm(0x64006400u, p01, 0x05030502u);
+        {dots_q41_16_lo}
+        unsigned int p23 = __builtin_amdgcn_perm(od, ev, 0x07030602u);
+        h0 = __builtin_amdgcn_perm(0x64006400u, p23, 0x05010500u);
+        h1 = __builtin_amdgcn_perm(0x64006400u, p23, 0x05030502u);
+        {dots_q41_16_hi}
+      }}
+      float bias = mw - 1024.0f * dw;
+      float acc[{T}];
+      #pragma unroll
+      for (int t = 0; t < {T}; t++) acc[t] = a[t] * dw + bias * ({xsum_rd});
+      {_make_parallel_reduce_store(T, r_expr, acc_op)}"""
+    pp_loop = (
+      f"""    #pragma nounroll
+    for (int r = 0; r < {rows_per_wg - 2}; r += 2) {{
+      int rn1 = (row_base + r + 1) < {out_features} ? (row_base + r + 1) : ({out_features} - 1);
+      p1_w = q41h16_load(W + (size_t)rn1 * {row_bytes}u, q_voff, dm_voff);
+      SCHED_BARRIER();
+      {{ {_comp_q41_16("p0_w", "r")} }}
+      int rn2 = (row_base + r + 2) < {out_features} ? (row_base + r + 2) : ({out_features} - 1);
+      p0_w = q41h16_load(W + (size_t)rn2 * {row_bytes}u, q_voff, dm_voff);
+      SCHED_BARRIER();
+      {{ {_comp_q41_16("p1_w", "r + 1")} }}
+    }}"""
+      if rows_per_wg > 2 else ""
+    )
+    body = f"""
+struct Q41Half16 {{
+  u2_a2 q;
+  unsigned int dm;
+}};
+static inline DEVICE_FN Q41Half16 q41h16_load(
+    const unsigned char* row_ptr, unsigned int q_voff, unsigned int dm_voff) {{
+  Q41Half16 r;
+  r.q  = *((const u2_a2*)(row_ptr + q_voff));
+  r.dm = *((const unsigned int*)(row_ptr + dm_voff));
+  return r;
+}}
+GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {total_threads}))){wpe_attr} {kname}(
+    float* __restrict__ out, const unsigned char* __restrict__ W, {x_ptr_t} __restrict__ x{extra_params}) {{
+  SHARED_MEM float smem[{waves_per_row * rows_per_wg * T}];
+  int gidx0 = (int)__ockl_get_group_id(0);
+  int lane  = (int)__ockl_get_local_id(0);
+  int w_id  = WAVE_UNIFORM((int)__ockl_get_local_id(1));
+  int tid   = w_id * 32 + lane;
+  int row_base  = gidx0 * {rows_per_wg};
+  int smem_base = w_id * ({rows_per_wg * T});
+  {init_smem}
+  {chunk_hdr}
+    int lg   = ch * {32 * waves_per_row} + tid;
+    int blk  = lg >> 1;
+    int h16  = lg & 1;
+    int elem = blk * 32 + h16 * 16;
+    unsigned int dm_voff = (unsigned int)(blk * 20);
+    unsigned int q_voff  = dm_voff + 4u + (unsigned int)(h16 * 8);
+    h2_t xh[{T}][8];
+    {xsum_decl}
+    {x_load_loop}
+    {xsum_calc}
+    int r0 = row_base < {out_features} ? row_base : ({out_features} - 1);
+    Q41Half16 p0_w = q41h16_load(W + (size_t)r0 * {row_bytes}u, q_voff, dm_voff);
+    Q41Half16 p1_w;
+    SCHED_BARRIER();
+{pp_loop}
+    {{
+      int rlast = (row_base + {rows_per_wg - 1}) < {out_features} ? (row_base + {rows_per_wg - 1}) : ({out_features} - 1);
+      p1_w = q41h16_load(W + (size_t)rlast * {row_bytes}u, q_voff, dm_voff);
+      SCHED_BARRIER();
+      {{ {_comp_q41_16("p0_w", str(rows_per_wg - 2))} }}
+      {{ {_comp_q41_16("p1_w", str(rows_per_wg - 1))} }}
+    }}
+  }}
+  WG_BARRIER();
+  if (w_id == 0 && lane < {rows_per_wg}) {{
+    int row = row_base + lane;
+    if (row < {out_features}) {{
+      #pragma unroll
+      for (int t = 0; t < {T}; t++) {{
+        float sum = 0.0f;
+        {epilogue_w_pragma}
+        for (int w = 0; w < {waves_per_row}; w++) {{
+          sum += smem[w * ({rows_per_wg * T}) + lane * {T} + t];
+        }}
+        out[t * {out_features} + row] = sum;
+      }}
+    }}
+  }}
+}}
+"""
+    return _HIP_PREAMBLE + body, (n_wg, 1, 1), lsize, kname
+
+  # 8 elems/lane (w8 = 256 th/WG): Q41Half8 = uint32 q (4B) + uint32 dm (4B) = ONLY 2 VGPRs/row!
+  w8_otf_xsum = (T >= 6)
+  if fuse_mode == "convprep":
+    w8_x_load_loop = _make_convprep_fused(2)
+  else:
+    if fuse_mode == "swiglu":
+      load_x8 = _make_swiglu_load(2)
+    elif x_is_f16:
+      load_x8 = f"""
+        {x_ptr_t} xp = x + t * {in_features} + elem;
+        u4_a2 xv = *((const u4_a2*)(xp));
+        xh[t][0] = xv[0]; xh[t][1] = xv[1]; xh[t][2] = xv[2]; xh[t][3] = xv[3];"""
+    else:
+      load_x8 = f"""
+        {x_ptr_t} xp = x + t * {in_features} + elem;
+        float4 fv0 = *((const float4*)(xp));
+        float4 fv1 = *((const float4*)(xp + 4));
+        xh[t][0] = pack_f2_h2(fv0.x, fv0.y); xh[t][1] = pack_f2_h2(fv0.z, fv0.w);
+        xh[t][2] = pack_f2_h2(fv1.x, fv1.y); xh[t][3] = pack_f2_h2(fv1.z, fv1.w);"""
+    w8_x_load_loop = f"""#pragma unroll
+    for (int t = 0; t < {T}; t++) {{
+      {load_x8}
+    }}"""
+  if w8_otf_xsum:
+    x_decls_w8 = f"""
+    h2_t xh[{T}][4];
+    {w8_x_load_loop}"""
+    xsum_param = ""
+    xsum_arg = ""
+    xsum_expr = (
+      "fdot2_u32(0x3c003c00u, xh[t][3], fdot2_u32(0x3c003c00u, xh[t][2], "
+      "fdot2_u32(0x3c003c00u, xh[t][1], fdot2_u32(0x3c003c00u, xh[t][0], 0.0f))))"
+    )
+  else:
+    x_decls_w8 = f"""
+    h2_t xh[{T}][4];
+    float xsum[{T}];
+    {w8_x_load_loop}
+    #pragma unroll
+    for (int t = 0; t < {T}; t++) {{
+      xsum[t] = fdot2_u32(0x3c003c00u, xh[t][3], fdot2_u32(0x3c003c00u, xh[t][2],
+                fdot2_u32(0x3c003c00u, xh[t][1], fdot2_u32(0x3c003c00u, xh[t][0], 0.0f))));
+    }}"""
+    xsum_param = f", const float xsum[{T}]"
+    xsum_arg = ", xsum"
+    xsum_expr = "xsum[t]"
+
+  dots_q41_8 = (
+    " ".join(f"a[{t}] = fdot2_u32(h0, xh[{t}][0], 0.0f);" for t in range(T)) + " "
+    + " ".join(f"a[{t}] = fdot2_u32(h1, xh[{t}][1], a[{t}]);" for t in range(T)) + " "
+    + " ".join(f"a[{t}] = fdot2_u32(h2, xh[{t}][2], a[{t}]);" for t in range(T)) + " "
+    + " ".join(f"a[{t}] = fdot2_u32(h3, xh[{t}][3], a[{t}]);" for t in range(T))
+  )
+  body = f"""
+struct Q41Half8 {{
+  unsigned int q;
+  unsigned int dm;
+}};
+static inline DEVICE_FN Q41Half8 q41h8_load(
+    const unsigned char* row_ptr, unsigned int q_voff, unsigned int dm_voff) {{
+  Q41Half8 r;
+  r.q  = *((const unsigned int*)(row_ptr + q_voff));
+  r.dm = *((const unsigned int*)(row_ptr + dm_voff));
+  return r;
+}}
+static inline DEVICE_FN void q41h8_computeT(
+    const Q41Half8& r, const h2_t xh[{T}][4]{xsum_param}, float acc[{T}]) {{
+  float dw = unpack_h2_lo(r.dm);
+  float mw = unpack_h2_hi(r.dm);
+  float bias = mw - 1024.0f * dw;
+  unsigned int ev = r.q & 0x0F0F0F0Fu;
+  unsigned int od = (r.q >> 4) & 0x0F0F0F0Fu;
+  unsigned int p01 = __builtin_amdgcn_perm(od, ev, 0x05010400u);
+  unsigned int p23 = __builtin_amdgcn_perm(od, ev, 0x07030602u);
+  unsigned int h0 = __builtin_amdgcn_perm(0x64006400u, p01, 0x05010500u);
+  unsigned int h1 = __builtin_amdgcn_perm(0x64006400u, p01, 0x05030502u);
+  unsigned int h2 = __builtin_amdgcn_perm(0x64006400u, p23, 0x05010500u);
+  unsigned int h3 = __builtin_amdgcn_perm(0x64006400u, p23, 0x05030502u);
+  float a[{T}];
+  {dots_q41_8}
+  #pragma unroll
+  for (int t = 0; t < {T}; t++) {{
+    acc[t] = a[t] * dw + bias * ({xsum_expr});
+  }}
+}}
+GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {total_threads}))){wpe_attr} {kname}(
+    float* __restrict__ out, const unsigned char* __restrict__ W, {x_ptr_t} __restrict__ x{extra_params}) {{
+  SHARED_MEM float smem[{waves_per_row * rows_per_wg * T}];
+  int gidx0 = (int)__ockl_get_group_id(0);
+  int lane  = (int)__ockl_get_local_id(0);
+  int w_id  = WAVE_UNIFORM((int)__ockl_get_local_id(1));
+  int row_base  = gidx0 * {rows_per_wg};
+  int smem_base = w_id * ({rows_per_wg * T});
+  {init_smem}
+  {chunk_hdr}
+    int lg     = ch * {32 * waves_per_row} + w_id * 32 + lane;
+    int blk    = lg >> 2;
+    int q4_sub = lg & 3;
+    int elem   = lg * 8;
+    unsigned int dm_voff = (unsigned int)(blk * 20);
+    unsigned int q_voff  = dm_voff + 4u + (unsigned int)(q4_sub * 4);
+    {x_decls_w8}
+    int r0 = row_base < {out_features} ? row_base : ({out_features} - 1);
+    Q41Half8 p0_w = q41h8_load(W + (size_t)r0 * {row_bytes}u, q_voff, dm_voff);
+    Q41Half8 p1_w;
+    SCHED_BARRIER();
+    #pragma nounroll
+    for (int r = 0; r < {rows_per_wg - 2}; r += 2) {{
+      int rn1 = (row_base + r + 1) < {out_features} ? (row_base + r + 1) : ({out_features} - 1);
+      p1_w = q41h8_load(W + (size_t)rn1 * {row_bytes}u, q_voff, dm_voff);
+      SCHED_BARRIER();
+      {{
+        float acc[{T}];
+        q41h8_computeT(p0_w, xh{xsum_arg}, acc);
+        {_make_parallel_reduce_store(T, "r", acc_op)}
+      }}
+      int rn2 = (row_base + r + 2) < {out_features} ? (row_base + r + 2) : ({out_features} - 1);
+      p0_w = q41h8_load(W + (size_t)rn2 * {row_bytes}u, q_voff, dm_voff);
+      SCHED_BARRIER();
+      {{
+        float acc[{T}];
+        q41h8_computeT(p1_w, xh{xsum_arg}, acc);
+        {_make_parallel_reduce_store(T, "r + 1", acc_op)}
+      }}
+    }}
+    {{
+      int rlast = (row_base + {rows_per_wg - 1}) < {out_features} ? (row_base + {rows_per_wg - 1}) : ({out_features} - 1);
+      p1_w = q41h8_load(W + (size_t)rlast * {row_bytes}u, q_voff, dm_voff);
+      SCHED_BARRIER();
+      {{
+        float acc[{T}];
+        q41h8_computeT(p0_w, xh{xsum_arg}, acc);
+        {_make_parallel_reduce_store(T, f"{rows_per_wg - 2}", acc_op)}
+      }}
+      {{
+        float acc[{T}];
+        q41h8_computeT(p1_w, xh{xsum_arg}, acc);
+        {_make_parallel_reduce_store(T, f"{rows_per_wg - 1}", acc_op)}
+      }}
+    }}
+  }}
+  WG_BARRIER();
+  if (w_id == 0 && lane < {rows_per_wg}) {{
+    int row = row_base + lane;
+    if (row < {out_features}) {{
+      #pragma unroll
+      for (int t = 0; t < {T}; t++) {{
+        float sum = 0.0f;
+        {epilogue_w_pragma}
+        for (int w = 0; w < {waves_per_row}; w++) {{
+          sum += smem[w * ({rows_per_wg * T}) + lane * {T} + t];
+        }}
+        out[t * {out_features} + row] = sum;
+      }}
+    }}
+  }}
+}}
+"""
+  return _HIP_PREAMBLE + body, (n_wg, 1, 1), lsize, kname
+
+
+def _gen_dflash_q8(
+  out_features: int,
+  in_features: int,
+  T: int,
+  x_is_f16: bool,
+  nt: bool = False,
+  fuse_mode: str = "",
+):
+  if os.environ.get("DFLASH_Q4_1", "0") == "1":
+    return _gen_dflash_q4_1(out_features, in_features, T, x_is_f16, nt=nt, fuse_mode=fuse_mode)
+  return _gen_dflash_q8_impl(out_features, in_features, T, x_is_f16, nt=nt, fuse_mode=fuse_mode)
+
+
+@functools.cache
+def _gen_dflash_q8_impl(
+  out_features: int,
+  in_features: int,
+  T: int,
+  x_is_f16: bool,
+  nt: bool = False,
+  fuse_mode: str = "",
+):
+  assert in_features % 2048 == 0 and 1 <= T <= 8
+  assert fuse_mode in ("", "convprep", "swiglu")
+  if fuse_mode == "convprep":
+    assert x_is_f16 and (in_features % 16) == 0
+  elif fuse_mode == "swiglu":
+    assert not x_is_f16
+  n_blocks = in_features // 32
+  row_bytes = n_blocks * 34
+  # T <= 5 (non-fused, in_features <= 2048): 16 elems/lane w4 (global_load_b128, V<=60, LDS<=1KB, 32/32 occ!).
+  # T >= 6 or fused convprep/swiglu or in_features >= 6144: 8 elems/lane w8 (256 th/WG = 32/32 occ, LDS<=4KB via otf_xsum!).
+  use_w8 = (T >= 6) or (fuse_mode in ("convprep", "swiglu")) or (in_features >= 6144)
+  if not use_w8:
+    if in_features == 2048:
+      waves_per_row, n_chunks = 4, 1
+    elif in_features == 6144:
+      waves_per_row, n_chunks = 12, 1
+    elif in_features == 10240:
+      waves_per_row, n_chunks = 20, 1
+    else:
+      waves_per_row, n_chunks = 4, in_features // 2048
+  else:
+    if in_features == 2048:
+      waves_per_row, n_chunks = 8, 1
+    elif in_features == 6144:
+      waves_per_row, n_chunks = 8, 3
+    elif in_features == 10240:
+      waves_per_row, n_chunks = 8, 5
+    else:
+      waves_per_row, n_chunks = 8, in_features // 2048
+
+  if in_features == 2048:
+    rows_per_wg = 16 if out_features >= 2048 else 4
+  else:
+    rows_per_wg = 8 if out_features >= 2048 else (4 if out_features >= 512 else 2)
+  n_wg = (out_features + rows_per_wg - 1) // rows_per_wg
+  lsize = (32, waves_per_row, 1)
+  total_threads = 32 * waves_per_row
+  x_ptr_t = "const half*" if x_is_f16 else "const float*"
+  ftag = f"_{fuse_mode}" if fuse_mode else ""
+  sfx = f"w{waves_per_row}_t{T}_{'h' if x_is_f16 else 'f'}{'_nt' if nt else ''}{ftag}"
+  kname = f"rdna3_df_q8_c{n_chunks}_r{rows_per_wg}_o{out_features}_i{in_features}_{sfx}"
+  wpe_attr_q8 = " __attribute__((amdgpu_waves_per_eu(16, 16)))" if (T <= 6 or (in_features >= 6144 and T <= 8)) else ""
+  # Disable slc dlc on gfx1102 (Infinity Cache helps!); keep kname intact for hotpatch ABI.
+  w_load_macro = "#define Q8_LOAD(p) (*(p))"
+
+  extra_params = (
+    ", const float* __restrict__ coeffs, const float* __restrict__ base0"
+    if fuse_mode == "convprep" else ""
+  )
+  acc_op = "=" if n_chunks == 1 else "+="
+  init_smem = "" if n_chunks == 1 else f"""
+  if (lane == 0) {{
+    #pragma nounroll
+    for (int r = 0; r < {rows_per_wg}; r++) {{
+      #pragma unroll
+      for (int t = 0; t < {T}; t++) smem[smem_base + r * {T} + t] = 0.0f;
+    }}
+  }}"""
+  chunk_hdr = f"#pragma nounroll\n  for (int ch = 0; ch < {n_chunks}; ch++) {{" if n_chunks > 1 else "  { int ch = 0;"
+  epilogue_w_pragma = "#pragma unroll" if waves_per_row <= 8 else "#pragma nounroll"
+  num_g = in_features // 16
+
+  def _make_convprep_fused_load(n_f4: int) -> str:
+    # Directly fuse global x load + convprep -> xh[t][2*i..2*i+1] with per-(i,t) SCHED_BARRIER()!
+    # Eliminates double-live old/new xh AND 32-VGPR b0v/b1v CSE -> drops V=110/83 straight to <=64!
+    return f"""
+    int g = elem >> 4;
+    #pragma unroll
+    for (int i = 0; i < {n_f4}; i++) {{
+      SCHED_BARRIER();
+      float4 b0v = *((const float4*)(base0 + elem + i * 4));
+      float4 b1v = *((const float4*)(base0 + {in_features} + elem + i * 4));
+      #pragma unroll
+      for (int t = 0; t < {T}; t++) {{
+        SCHED_BARRIER();
+        const float* cp = coeffs + (size_t)t * {4 * num_g};
+        float dc0 = cp[g];
+        u2_a2 x0v = *((const u2_a2*)(x + (size_t)t * {in_features} + elem + i * 4));
+        float y0 = (b0v.x + dc0) * unpack_h2_lo(x0v[0]);
+        float y1 = (b0v.y + dc0) * unpack_h2_hi(x0v[0]);
+        float y2 = (b0v.z + dc0) * unpack_h2_lo(x0v[1]);
+        float y3 = (b0v.w + dc0) * unpack_h2_hi(x0v[1]);
         if (t > 0) {{
-          int tm1 = (t > 0) ? (t - 1) : 0;
-          y0 += (b1v.x + dc1) * unpack_h2_lo(xh[tm1][2*i]);
-          y1 += (b1v.y + dc1) * unpack_h2_hi(xh[tm1][2*i]);
-          y2 += (b1v.z + dc1) * unpack_h2_lo(xh[tm1][2*i+1]);
-          y3 += (b1v.w + dc1) * unpack_h2_hi(xh[tm1][2*i+1]);
+          float dc1 = cp[{num_g} + g];
+          u2_a2 x1v = *((const u2_a2*)(x + (size_t)(t - 1) * {in_features} + elem + i * 4));
+          y0 += (b1v.x + dc1) * unpack_h2_lo(x1v[0]);
+          y1 += (b1v.y + dc1) * unpack_h2_hi(x1v[0]);
+          y2 += (b1v.z + dc1) * unpack_h2_lo(x1v[1]);
+          y3 += (b1v.w + dc1) * unpack_h2_hi(x1v[1]);
         }}
         xh[t][2*i]   = pack_f2_h2(y0, y1);
         xh[t][2*i+1] = pack_f2_h2(y2, y3);
@@ -387,11 +846,12 @@ def _gen_dflash_q8(
         float s3 = (gf.w * __builtin_amdgcn_rcpf(1.0f + fast_expf(-gf.w))) * uf.w;
         xh[t][2*i]   = pack_f2_h2(s0, s1);
         xh[t][2*i+1] = pack_f2_h2(s2, s3);
+        SCHED_BARRIER();
       }}"""
 
   if not use_w8:
     xsum_in_lds = (T >= 5)
-    late_w_prefetch = (fuse_mode == "convprep")
+    late_w_prefetch = (fuse_mode in ("convprep", "swiglu"))
     if fuse_mode == "swiglu":
       x_load_body = _make_swiglu_load(4)
     elif x_is_f16:
@@ -411,7 +871,14 @@ def _gen_dflash_q8(
         xh[t][2*i]   = pack_f2_h2(fv.x, fv.y);
         xh[t][2*i+1] = pack_f2_h2(fv.z, fv.w);
       }}"""
-    conv_block = _make_convprep_inplace(4) if fuse_mode == "convprep" else ""
+    if fuse_mode == "convprep":
+      x_load_loop = _make_convprep_fused_load(4)
+    else:
+      x_load_loop = f"""#pragma unroll
+    for (int t = 0; t < {T}; t++) {{
+      {x_load_body}
+    }}"""
+    conv_block = ""
     interleaved_dots = (
       " ".join(f"a[{t}] = fdot2_u32(p0, xh[{t}][2*i], a[{t}]);" for t in range(T))
       + " "
@@ -429,25 +896,53 @@ def _gen_dflash_q8(
       xsum_read = "xsum[t]"
     w_prefetch_stmt = f"""
     int r0 = row_base < {out_features} ? row_base : ({out_features} - 1);
-    Q8Half16 cur = q8h16_load(W + (size_t)r0 * {row_bytes}u, q_voff, d_voff);
+    Q8Half16 p0_w = q8h16_load(W + (size_t)r0 * {row_bytes}u, q_voff, d_voff);
+    Q8Half16 p1_w;
     SCHED_BARRIER();"""
     early_w = "" if late_w_prefetch else w_prefetch_stmt
     late_w = w_prefetch_stmt if late_w_prefetch else ""
-    compute_inline = f"""
-      float dw = (float)(__builtin_bit_cast(half, cur.d_bits));
+    def _compute_q8h16(var: str, r_expr: str) -> str:
+      return f"""
+      float dw = (float)(__builtin_bit_cast(half, {var}.d_bits));
       float a[{T}];
       #pragma unroll
       for (int t = 0; t < {T}; t++) a[t] = 0.0f;
       #pragma unroll
       for (int i = 0; i < 4; i++) {{
-        unsigned int u = cur.q[i] ^ 0x80808080u;
+        unsigned int u = {var}.q[i] ^ 0x80808080u;
         unsigned int p0 = __builtin_amdgcn_perm(0x64006400u, u, 0x05010500u);
         unsigned int p1 = __builtin_amdgcn_perm(0x64006400u, u, 0x05030502u);
         {interleaved_dots}
       }}
       float bias = -1152.0f * dw;
+      float acc[{T}];
       #pragma unroll
-      for (int t = 0; t < {T}; t++) acc[t] = a[t] * dw + bias * ({xsum_read});"""
+      for (int t = 0; t < {T}; t++) acc[t] = a[t] * dw + bias * ({xsum_read});
+      {_make_parallel_reduce_store(T, r_expr, acc_op)}"""
+    assert rows_per_wg >= 2 and rows_per_wg % 2 == 0
+    pp_q8_loop = (
+      f"""    #pragma nounroll
+    for (int r = 0; r < {rows_per_wg - 2}; r += 2) {{
+      int rn1 = (row_base + r + 1) < {out_features} ? (row_base + r + 1) : ({out_features} - 1);
+      p1_w = q8h16_load(W + (size_t)rn1 * {row_bytes}u, q_voff, d_voff);
+      SCHED_BARRIER();
+      {{ {_compute_q8h16("p0_w", "r")} }}
+      int rn2 = (row_base + r + 2) < {out_features} ? (row_base + r + 2) : ({out_features} - 1);
+      p0_w = q8h16_load(W + (size_t)rn2 * {row_bytes}u, q_voff, d_voff);
+      SCHED_BARRIER();
+      {{ {_compute_q8h16("p1_w", "r + 1")} }}
+    }}"""
+      if rows_per_wg > 2
+      else ""
+    )
+    row_loop_code = f"""{pp_q8_loop}
+    {{
+      int rlast = (row_base + {rows_per_wg - 1}) < {out_features} ? (row_base + {rows_per_wg - 1}) : ({out_features} - 1);
+      p1_w = q8h16_load(W + (size_t)rlast * {row_bytes}u, q_voff, d_voff);
+      SCHED_BARRIER();
+      {{ {_compute_q8h16("p0_w", str(rows_per_wg - 2))} }}
+      {{ {_compute_q8h16("p1_w", str(rows_per_wg - 1))} }}
+    }}"""
     body = f"""
 {w_load_macro}
 struct Q8Half16 {{
@@ -463,7 +958,7 @@ static inline DEVICE_FN Q8Half16 q8h16_load(
   return r;
 }}
 
-GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {total_threads}))) {kname}(
+GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {total_threads}))){wpe_attr_q8} {kname}(
     float* __restrict__ out, const unsigned char* __restrict__ W, {x_ptr_t} __restrict__ x{extra_params}) {{
   SHARED_MEM float smem[{waves_per_row * rows_per_wg * T}];
   {xsum_lds_decl}
@@ -487,10 +982,7 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {total_threads}))) 
 
     h2_t xh[{T}][8];
     {xsum_local_decl}
-    #pragma unroll
-    for (int t = 0; t < {T}; t++) {{
-      {x_load_body}
-    }}
+    {x_load_loop}
     {conv_block}
     {late_w}
     #pragma unroll
@@ -503,20 +995,7 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {total_threads}))) 
       {xsum_store}
     }}
 
-    #pragma nounroll
-    for (int r = 0; r < {rows_per_wg} - 1; r++) {{
-      int rn = (row_base + r + 1) < {out_features} ? (row_base + r + 1) : ({out_features} - 1);
-      Q8Half16 nxt = q8h16_load(W + (size_t)rn * {row_bytes}u, q_voff, d_voff);
-      float acc[{T}];
-      {compute_inline}
-      {_make_parallel_reduce_store(T, "r", acc_op)}
-      cur = nxt;
-    }}
-    {{
-      float acc[{T}];
-      {compute_inline}
-      {_make_parallel_reduce_store(T, f"{rows_per_wg} - 1", acc_op)}
-    }}
+    {row_loop_code}
   }}
 
   WG_BARRIER();
@@ -538,33 +1017,34 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {total_threads}))) 
 """
     return _HIP_PREAMBLE + body, (n_wg, 1, 1), lsize, kname
 
-  # 8-elem/lane VGPR-x fallback path (T in 7..8, in_features >= 10240): precomputed xsum[T] fits V<=81 (32/32 occ, 0/0 spills!).
-  otf_xsum = False
-  if fuse_mode == "swiglu":
-    load_x8 = _make_swiglu_load(2)
-  elif x_is_f16:
-    load_x8 = f"""
-      {x_ptr_t} xp = x + t * {in_features} + elem;
-      u4_a2 xv = *((const u4_a2*)(xp));
-      xh[t][0] = xv[0]; xh[t][1] = xv[1]; xh[t][2] = xv[2]; xh[t][3] = xv[3];"""
+  # 8-elem/lane VGPR-x path (w8 = 256 th/WG): otf_xsum for T>=6 -> ZERO xsum_lds (LDS<=4KB!) + saves T VGPRs!
+  w8_otf_xsum = (T >= 6)
+  if fuse_mode == "convprep":
+    w8_x_load_loop = _make_convprep_fused_load(2)
   else:
-    load_x8 = f"""
-      {x_ptr_t} xp = x + t * {in_features} + elem;
-      float4 fv0 = *((const float4*)(xp));
-      float4 fv1 = *((const float4*)(xp + 4));
-      xh[t][0] = pack_f2_h2(fv0.x, fv0.y); xh[t][1] = pack_f2_h2(fv0.z, fv0.w);
-      xh[t][2] = pack_f2_h2(fv1.x, fv1.y); xh[t][3] = pack_f2_h2(fv1.z, fv1.w);"""
-  conv_block_w8 = _make_convprep_inplace(2) if fuse_mode == "convprep" else ""
-  if otf_xsum:
-    ch_sched = "SCHED_BARRIER();" if n_chunks > 1 else ""
-    x_decls_w8 = f"""
-    h2_t xh[{T}][4];
-    #pragma unroll
+    if fuse_mode == "swiglu":
+      load_x8 = _make_swiglu_load(2)
+    elif x_is_f16:
+      load_x8 = f"""
+        {x_ptr_t} xp = x + t * {in_features} + elem;
+        u4_a2 xv = *((const u4_a2*)(xp));
+        xh[t][0] = xv[0]; xh[t][1] = xv[1]; xh[t][2] = xv[2]; xh[t][3] = xv[3];"""
+    else:
+      load_x8 = f"""
+        {x_ptr_t} xp = x + t * {in_features} + elem;
+        float4 fv0 = *((const float4*)(xp));
+        float4 fv1 = *((const float4*)(xp + 4));
+        xh[t][0] = pack_f2_h2(fv0.x, fv0.y); xh[t][1] = pack_f2_h2(fv0.z, fv0.w);
+        xh[t][2] = pack_f2_h2(fv1.x, fv1.y); xh[t][3] = pack_f2_h2(fv1.z, fv1.w);"""
+    w8_x_load_loop = f"""#pragma unroll
     for (int t = 0; t < {T}; t++) {{
       {load_x8}
-      {ch_sched}
-    }}
-    {conv_block_w8}"""
+    }}"""
+  w8_xsum_lds_decl = ""
+  if w8_otf_xsum:
+    x_decls_w8 = f"""
+    h2_t xh[{T}][4];
+    {w8_x_load_loop}"""
     xsum_param = ""
     xsum_arg = ""
     xsum_expr = (
@@ -575,11 +1055,7 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {total_threads}))) 
     x_decls_w8 = f"""
     h2_t xh[{T}][4];
     float xsum[{T}];
-    #pragma unroll
-    for (int t = 0; t < {T}; t++) {{
-      {load_x8}
-    }}
-    {conv_block_w8}
+    {w8_x_load_loop}
     #pragma unroll
     for (int t = 0; t < {T}; t++) {{
       xsum[t] = fdot2_u32(0x3c003c00u, xh[t][3], fdot2_u32(0x3c003c00u, xh[t][2],
@@ -628,12 +1104,14 @@ static inline DEVICE_FN void q8h8_computeT(
   }}
 }}
 
-GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {total_threads}))) {kname}(
+GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {total_threads}))){wpe_attr_q8} {kname}(
     float* __restrict__ out, const unsigned char* __restrict__ W, {x_ptr_t} __restrict__ x{extra_params}) {{
   SHARED_MEM float smem[{waves_per_row * rows_per_wg * T}];
+  {w8_xsum_lds_decl}
   int gidx0 = (int)__ockl_get_group_id(0);
   int lane  = (int)__ockl_get_local_id(0);
   int w_id  = WAVE_UNIFORM((int)__ockl_get_local_id(1));
+  int tid   = w_id * 32 + lane;
 
   int row_base  = gidx0 * {rows_per_wg};
   int smem_base = w_id * ({rows_per_wg * T});
@@ -646,24 +1124,45 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {total_threads}))) 
     int elem   = lg * 8;
     unsigned int d_voff = (unsigned int)(blk * 34);
     unsigned int q_voff = d_voff + 2u + (unsigned int)(q8_sub * 8);
-    int r0 = row_base < {out_features} ? row_base : ({out_features} - 1);
-    Q8Half8 cur = q8h8_load(W + (size_t)r0 * {row_bytes}u, q_voff, d_voff);
-    SCHED_BARRIER();
     {x_decls_w8}
+    int r0 = row_base < {out_features} ? row_base : ({out_features} - 1);
+    Q8Half8 p0_w = q8h8_load(W + (size_t)r0 * {row_bytes}u, q_voff, d_voff);
+    Q8Half8 p1_w;
+    SCHED_BARRIER();
 
     #pragma nounroll
-    for (int r = 0; r < {rows_per_wg} - 1; r++) {{
-      int rn = (row_base + r + 1) < {out_features} ? (row_base + r + 1) : ({out_features} - 1);
-      Q8Half8 nxt = q8h8_load(W + (size_t)rn * {row_bytes}u, q_voff, d_voff);
-      float acc[{T}];
-      q8h8_computeT(cur, xh{xsum_arg}, acc);
-      {_make_parallel_reduce_store(T, "r", acc_op)}
-      cur = nxt;
+    for (int r = 0; r < {rows_per_wg - 2}; r += 2) {{
+      int rn1 = (row_base + r + 1) < {out_features} ? (row_base + r + 1) : ({out_features} - 1);
+      p1_w = q8h8_load(W + (size_t)rn1 * {row_bytes}u, q_voff, d_voff);
+      SCHED_BARRIER();
+      {{
+        float acc[{T}];
+        q8h8_computeT(p0_w, xh{xsum_arg}, acc);
+        {_make_parallel_reduce_store(T, "r", acc_op)}
+      }}
+      int rn2 = (row_base + r + 2) < {out_features} ? (row_base + r + 2) : ({out_features} - 1);
+      p0_w = q8h8_load(W + (size_t)rn2 * {row_bytes}u, q_voff, d_voff);
+      SCHED_BARRIER();
+      {{
+        float acc[{T}];
+        q8h8_computeT(p1_w, xh{xsum_arg}, acc);
+        {_make_parallel_reduce_store(T, "r + 1", acc_op)}
+      }}
     }}
     {{
-      float acc[{T}];
-      q8h8_computeT(cur, xh{xsum_arg}, acc);
-      {_make_parallel_reduce_store(T, f"{rows_per_wg} - 1", acc_op)}
+      int rlast = (row_base + {rows_per_wg - 1}) < {out_features} ? (row_base + {rows_per_wg - 1}) : ({out_features} - 1);
+      p1_w = q8h8_load(W + (size_t)rlast * {row_bytes}u, q_voff, d_voff);
+      SCHED_BARRIER();
+      {{
+        float acc[{T}];
+        q8h8_computeT(p0_w, xh{xsum_arg}, acc);
+        {_make_parallel_reduce_store(T, f"{rows_per_wg - 2}", acc_op)}
+      }}
+      {{
+        float acc[{T}];
+        q8h8_computeT(p1_w, xh{xsum_arg}, acc);
+        {_make_parallel_reduce_store(T, f"{rows_per_wg - 1}", acc_op)}
+      }}
     }}
   }}
 
@@ -1287,11 +1786,9 @@ def _gen_dflash_q6k(
   n_sb = in_features // 256
   row_bytes = n_sb * 210
   n_chunks = in_features // 2048
-  # T <= 7: 4 waves/row (62,080 waves, global_load_b64, lo-then-hi + interleaved dots + parallel wave32_sum!).
-  #         T <= 3 keeps xsum in VGPRs (V<=59 = 32/32 occ, 236+ GB/s live!).
-  #         T = 4..7 keeps xsum in bank-conflict-free SoA LDS (V<=103 = 24-32/32 occ, 0/0 spills!).
-  # T >= 8: 8 waves/row fallback (4 lo + 4 hi elems/lane -> 0/0 spills).
-  use_w8 = (T >= 8)
+  # T <= 4: 4 waves/row (global_load_b64, V<=59 = 32/32 occ, LDS<=1KB!).
+  # T >= 5: 8 waves/row (4 lo + 4 hi elems/lane, otf_xsum -> V<=64 32/32 occ, LDS<=4KB, 0/0 spills!).
+  use_w8 = (T >= 5)
   waves_per_row = 8 if use_w8 else 4
   rows_per_wg = 16 if out_features >= 32768 else (8 if out_features >= 2048 else 4)
   if shortlist_prefix > 0:
@@ -1304,13 +1801,29 @@ def _gen_dflash_q6k(
   else:
     w_base_decl = "int w_row_base = row_base;"
     sl_sfx = ""
+  _act_sl = int(os.environ.get("DFLASH_Q6K_ACTIVE_PREFIX", "0"))
+  if shortlist_prefix > 0 and 0 < _act_sl < shortlist_prefix:
+    _active_sl_guard = (
+      f"if (row_base >= {_act_sl} && row_base < {shortlist_prefix}) {{\n"
+      f"    if (w_id == 0 && lane < {rows_per_wg}) {{\n"
+      f"      int row = row_base + lane;\n"
+      f"      #pragma unroll\n"
+      f"      for (int t = 0; t < {T}; t++) out[t * {out_features} + row] = -1e4f;\n"
+      f"    }}\n"
+      f"    return;\n"
+      f"  }}"
+    )
+  else:
+    _active_sl_guard = ""
   n_wg = (out_features + rows_per_wg - 1) // rows_per_wg
   lsize = (32, waves_per_row, 1)
   total_threads = 32 * waves_per_row
   x_ptr_t = "const half*" if x_is_f16 else "const float*"
   sfx = f"w{waves_per_row}_t{T}_{'h' if x_is_f16 else 'f'}{'_nt' if nt else ''}{sl_sfx}"
   kname = f"rdna3_df_q6k_c{n_chunks}_r{rows_per_wg}_o{out_features}_i{in_features}_{sfx}"
-  w_load_macro = "#define Q6K_LOAD(p) __builtin_nontemporal_load(p)" if nt else "#define Q6K_LOAD(p) (*(p))"
+  wpe_attr_q6 = " __attribute__((amdgpu_waves_per_eu(16, 16)))" if (T <= 6) else ""
+  # Disable slc dlc on gfx1102 (Infinity Cache helps!); keep kname intact for hotpatch ABI.
+  w_load_macro = "#define Q6K_LOAD(p) (*(p))"
 
   acc_op = "=" if n_chunks == 1 else "+="
   epilogue_w_pragma = "#pragma unroll"
@@ -1325,7 +1838,7 @@ def _gen_dflash_q6k(
   chunk_hdr = f"#pragma nounroll\n  for (int ch = 0; ch < {n_chunks}; ch++) {{" if n_chunks > 1 else "  { int ch = 0;"
 
   if not use_w8:
-    xsum_in_lds = (T >= 4)
+    xsum_in_lds = (T >= 5)
     load_lo_hi = (
       """
       u4_a2 vlo = *((const u4_a2*)(xp_lo));
@@ -1366,44 +1879,72 @@ def _gen_dflash_q6k(
       + " "
       + " ".join(f"ahi[{t}] = fdot2_u32(p_hi1, x_hi[{t}][2*i+1], ahi[{t}]);" for t in range(T))
     )
-    compute_inline = f"""
-      float d = (float)(__builtin_bit_cast(half, cur.d_bits));
-      float s_lo = (float)cur.sc_lo * d;
+    def _q6k16_compute(var: str, r_expr: str) -> str:
+      return f"""
+      float d = (float)(__builtin_bit_cast(half, (unsigned short){var}.d_bits));
+      float s_lo = (float){var}.sc_lo * d;
       float b_lo = -1056.0f * s_lo;
       float alo[{T}];
       #pragma unroll
       for (int t = 0; t < {T}; t++) alo[t] = 0.0f;
       #pragma unroll
       for (int i = 0; i < 2; i++) {{
-        unsigned int q_lo = (cur.ql[i] & 0x0F0F0F0Fu) | (((cur.qh[i] >> qh_sh_lo) & 0x03030303u) << 4);
+        unsigned int q_lo = ({var}.ql[i] & 0x0F0F0F0Fu) | ((({var}.qh[i] >> qh_sh_lo) & 0x03030303u) << 4);
         unsigned int p_lo0 = __builtin_amdgcn_perm(0x64006400u, q_lo, 0x05010500u);
         unsigned int p_lo1 = __builtin_amdgcn_perm(0x64006400u, q_lo, 0x05030502u);
         {il_lo}
       }}
+      float acc[{T}];
       #pragma unroll
       for (int t = 0; t < {T}; t++) acc[t] = alo[t] * s_lo + b_lo * ({xsum_lo_rd});
-      float s_hi = (float)cur.sc_hi * d;
+      float s_hi = (float){var}.sc_hi * d;
       float b_hi = -1056.0f * s_hi;
       float ahi[{T}];
       #pragma unroll
       for (int t = 0; t < {T}; t++) ahi[t] = 0.0f;
       #pragma unroll
       for (int i = 0; i < 2; i++) {{
-        unsigned int q_hi = ((cur.ql[i] >> 4) & 0x0F0F0F0Fu) | (((cur.qh[i] >> qh_sh_hi) & 0x03030303u) << 4);
+        unsigned int q_hi = (({var}.ql[i] >> 4) & 0x0F0F0F0Fu) | ((({var}.qh[i] >> qh_sh_hi) & 0x03030303u) << 4);
         unsigned int p_hi0 = __builtin_amdgcn_perm(0x64006400u, q_hi, 0x05010500u);
         unsigned int p_hi1 = __builtin_amdgcn_perm(0x64006400u, q_hi, 0x05030502u);
         {il_hi}
       }}
       #pragma unroll
-      for (int t = 0; t < {T}; t++) acc[t] += ahi[t] * s_hi + b_hi * ({xsum_hi_rd});"""
+      for (int t = 0; t < {T}; t++) acc[t] += ahi[t] * s_hi + b_hi * ({xsum_hi_rd});
+      {_make_parallel_reduce_store(T, r_expr, acc_op)}"""
+    assert rows_per_wg >= 2 and rows_per_wg % 2 == 0
+    pp_q6k16_loop = (
+      f"""    #pragma nounroll
+    for (int r = 0; r < {rows_per_wg - 2}; r += 2) {{
+      int rn1 = (row_base + r + 1) < {out_features} ? (r + 1) : r;
+      p1_w = q6k16_load(W_wg + (size_t)rn1 * {row_bytes}u, ql_voff, qh_voff, sc_voff, d_voff);
+      SCHED_BARRIER();
+      {{ {_q6k16_compute("p0_w", "r")} }}
+      int rn2 = (row_base + r + 2) < {out_features} ? (r + 2) : rn1;
+      p0_w = q6k16_load(W_wg + (size_t)rn2 * {row_bytes}u, ql_voff, qh_voff, sc_voff, d_voff);
+      SCHED_BARRIER();
+      {{ {_q6k16_compute("p1_w", "r + 1")} }}
+    }}"""
+      if rows_per_wg > 2
+      else ""
+    )
+    q6k16_row_loop = f"""Q6kLoaded16 p1_w;
+{pp_q6k16_loop}
+    {{
+      int rlast = (row_base + {rows_per_wg - 1}) < {out_features} ? {rows_per_wg - 1} : ({rows_per_wg - 2});
+      p1_w = q6k16_load(W_wg + (size_t)rlast * {row_bytes}u, ql_voff, qh_voff, sc_voff, d_voff);
+      SCHED_BARRIER();
+      {{ {_q6k16_compute("p0_w", str(rows_per_wg - 2))} }}
+      {{ {_q6k16_compute("p1_w", str(rows_per_wg - 1))} }}
+    }}"""
     body = f"""
 {w_load_macro}
 struct Q6kLoaded16 {{
   u2_a2 ql;
   u2_a2 qh;
-  signed char sc_lo;
-  signed char sc_hi;
-  unsigned short d_bits;
+  int sc_lo;
+  int sc_hi;
+  unsigned int d_bits;
 }};
 
 static inline DEVICE_FN Q6kLoaded16 q6k16_load(
@@ -1414,11 +1955,11 @@ static inline DEVICE_FN Q6kLoaded16 q6k16_load(
   r.qh     = Q6K_LOAD((const u2_a2*)(row_ptr + qh_voff));
   r.sc_lo  = Q6K_LOAD((const signed char*)(row_ptr + sc_voff));
   r.sc_hi  = Q6K_LOAD((const signed char*)(row_ptr + sc_voff + 4u));
-  r.d_bits = Q6K_LOAD((const unsigned short*)(row_ptr + d_voff));
+  r.d_bits = (unsigned int)Q6K_LOAD((const unsigned short*)(row_ptr + d_voff));
   return r;
 }}
 
-GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {total_threads}))) {kname}(
+GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {total_threads}))){wpe_attr_q6} {kname}(
     float* __restrict__ out, const unsigned char* __restrict__ W, {x_ptr_t} __restrict__ x) {{
   SHARED_MEM float smem[{waves_per_row * rows_per_wg * T}];
   {xsum_lds_decl}
@@ -1436,6 +1977,7 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {total_threads}))) 
   int qh_sh_hi = qh_sh_lo + 4;
 
   int row_base  = gidx0 * {rows_per_wg};
+  {_active_sl_guard}
   {w_base_decl}
   const unsigned char* W_wg = W + (size_t)w_row_base * {row_bytes}u;
   int smem_base = w_id * ({rows_per_wg * T});
@@ -1451,7 +1993,7 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {total_threads}))) 
     unsigned int sc_voff = blk_off + (unsigned int)(192 + half_id * 8 + sub);
     unsigned int d_voff  = blk_off + 208u;
 
-    Q6kLoaded16 cur = q6k16_load(W_wg, ql_voff, qh_voff, sc_voff, d_voff);
+    Q6kLoaded16 p0_w = q6k16_load(W_wg, ql_voff, qh_voff, sc_voff, d_voff);
     SCHED_BARRIER();
 
     h2_t x_lo[{T}][4], x_hi[{T}][4];
@@ -1479,20 +2021,7 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {total_threads}))) 
       {xsum_store}
     }}
 
-    #pragma nounroll
-    for (int r = 0; r < {rows_per_wg} - 1; r++) {{
-      int rn = (row_base + r + 1) < {out_features} ? (r + 1) : r;
-      Q6kLoaded16 nxt = q6k16_load(W_wg + (size_t)rn * {row_bytes}u, ql_voff, qh_voff, sc_voff, d_voff);
-      float acc[{T}];
-      {compute_inline}
-      {_make_parallel_reduce_store(T, "r", acc_op)}
-      cur = nxt;
-    }}
-    {{
-      float acc[{T}];
-      {compute_inline}
-      {_make_parallel_reduce_store(T, f"{rows_per_wg} - 1", acc_op)}
-    }}
+    {q6k16_row_loop}
   }}
 
   WG_BARRIER();
@@ -1583,7 +2112,7 @@ static inline DEVICE_FN Q6kLoaded8 q6k8_load(
   r.qh     = Q6K_LOAD((const unsigned int*)(row_ptr + qh_voff));
   r.sc_lo  = Q6K_LOAD((const signed char*)(row_ptr + sc_voff));
   r.sc_hi  = Q6K_LOAD((const signed char*)(row_ptr + sc_voff + 4u));
-  r.d_bits = Q6K_LOAD((const unsigned short*)(row_ptr + d_voff));
+  r.d_bits = (unsigned int)Q6K_LOAD((const unsigned short*)(row_ptr + d_voff));
   return r;
 }}
 
@@ -1612,7 +2141,7 @@ static inline DEVICE_FN void q6k8_computeT(
   }}
 }}
 
-GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {total_threads}))) {kname}(
+GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {total_threads}))){wpe_attr_q6} {kname}(
     float* __restrict__ out, const unsigned char* __restrict__ W, {x_ptr_t} __restrict__ x) {{
   SHARED_MEM float smem[{waves_per_row * rows_per_wg * T}];
   int gidx0 = (int)__ockl_get_group_id(0);
@@ -1626,6 +2155,7 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {total_threads}))) 
   int qh_sh_hi = qh_sh_lo + 4;
 
   int row_base  = gidx0 * {rows_per_wg};
+  {_active_sl_guard}
   {w_base_decl}
   const unsigned char* W_wg = W + (size_t)w_row_base * {row_bytes}u;
   int smem_base = w_id * ({rows_per_wg * T});
@@ -1641,23 +2171,44 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, {total_threads}))) 
     unsigned int sc_voff = blk_off + (unsigned int)(192 + half_id * 8 + sub);
     unsigned int d_voff  = blk_off + 208u;
 
-    Q6kLoaded8 cur = q6k8_load(W_wg, ql_voff, qh_voff, sc_voff, d_voff);
-    SCHED_BARRIER();
     {x_decls_w8}
+    Q6kLoaded8 p0_w = q6k8_load(W_wg, ql_voff, qh_voff, sc_voff, d_voff);
+    Q6kLoaded8 p1_w;
+    SCHED_BARRIER();
 
     #pragma nounroll
-    for (int r = 0; r < {rows_per_wg} - 1; r++) {{
-      int rn = (row_base + r + 1) < {out_features} ? (r + 1) : r;
-      Q6kLoaded8 nxt = q6k8_load(W_wg + (size_t)rn * {row_bytes}u, ql_voff, qh_voff, sc_voff, d_voff);
-      float acc[{T}];
-      q6k8_computeT(cur, qh_sh_lo, qh_sh_hi, x_lo, x_hi{xsum_args}, acc);
-      {_make_parallel_reduce_store(T, "r", acc_op)}
-      cur = nxt;
+    for (int r = 0; r < {rows_per_wg - 2}; r += 2) {{
+      int rn1 = (row_base + r + 1) < {out_features} ? (r + 1) : r;
+      p1_w = q6k8_load(W_wg + (size_t)rn1 * {row_bytes}u, ql_voff, qh_voff, sc_voff, d_voff);
+      SCHED_BARRIER();
+      {{
+        float acc[{T}];
+        q6k8_computeT(p0_w, qh_sh_lo, qh_sh_hi, x_lo, x_hi{xsum_args}, acc);
+        {_make_parallel_reduce_store(T, "r", acc_op)}
+      }}
+      int rn2 = (row_base + r + 2) < {out_features} ? (r + 2) : rn1;
+      p0_w = q6k8_load(W_wg + (size_t)rn2 * {row_bytes}u, ql_voff, qh_voff, sc_voff, d_voff);
+      SCHED_BARRIER();
+      {{
+        float acc[{T}];
+        q6k8_computeT(p1_w, qh_sh_lo, qh_sh_hi, x_lo, x_hi{xsum_args}, acc);
+        {_make_parallel_reduce_store(T, "r + 1", acc_op)}
+      }}
     }}
     {{
-      float acc[{T}];
-      q6k8_computeT(cur, qh_sh_lo, qh_sh_hi, x_lo, x_hi{xsum_args}, acc);
-      {_make_parallel_reduce_store(T, f"{rows_per_wg} - 1", acc_op)}
+      int rlast = (row_base + {rows_per_wg - 1}) < {out_features} ? {rows_per_wg - 1} : ({rows_per_wg - 2});
+      p1_w = q6k8_load(W_wg + (size_t)rlast * {row_bytes}u, ql_voff, qh_voff, sc_voff, d_voff);
+      SCHED_BARRIER();
+      {{
+        float acc[{T}];
+        q6k8_computeT(p0_w, qh_sh_lo, qh_sh_hi, x_lo, x_hi{xsum_args}, acc);
+        {_make_parallel_reduce_store(T, f"{rows_per_wg - 2}", acc_op)}
+      }}
+      {{
+        float acc[{T}];
+        q6k8_computeT(p1_w, qh_sh_lo, qh_sh_hi, x_lo, x_hi{xsum_args}, acc);
+        {_make_parallel_reduce_store(T, f"{rows_per_wg - 1}", acc_op)}
+      }}
     }}
   }}
 

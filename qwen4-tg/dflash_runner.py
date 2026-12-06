@@ -315,8 +315,10 @@ def _prefill_trunk_with_taps(
   ):
     from hcq_lab.amd_fused_microkernels import (
       run_amd_rmsnorm_dyn, run_amd_hc_down_silu_f16_dyn,
-      run_amd_hc_mix_rmsnorm_dyn, run_amd_hc_residual_rmsnorm_dyn,
+      run_amd_hc_mix_rmsnorm_dyn, run_amd_q80_hcmix_wmma_dyn,
+      run_amd_hc_residual_rmsnorm_dyn,
     )
+    _fuse_hc_up_mix = os.environ.get("AMD_FUSED_HC_UP_MIX", "1") != "0"
     for blk in model.blk:
       blk._init_state(xs)
       if hasattr(blk, "ple"):
@@ -331,14 +333,24 @@ def _prefill_trunk_with_taps(
 
       di_a = blk.hc_attn.down_inject(xn.flatten(2))
       ds_a = run_amd_hc_down_silu_f16_dyn(di_a, blk.hc_attn.low_rank, blk.hc_attn.count)
-      up_a = blk.hc_attn.up(ds_a)
       an_w = getattr(blk.attn_norm, "weight", None)
       an_eps = float(getattr(blk.attn_norm, "eps", 1e-6))
-      h_attn, mixed_tap, _ = run_amd_hc_mix_rmsnorm_dyn(
-        up_a, xn, blk.hc_attn.count, blk.hc_attn.dim,
-        an_w, an_eps,
-        out_f16=True, save_mixed=(i in cap_set), mixed_dtype=aux_dtype,
-      )
+      if (
+        _fuse_hc_up_mix and an_w is None
+        and getattr(blk.hc_attn.up, "ggml_type", None) == 8 and hasattr(blk.hc_attn.up, "packed")
+        and blk.hc_attn.count == 4 and blk.hc_attn.low_rank % 64 == 0 and blk.hc_attn.dim % 16 == 0
+      ):
+        h_attn, mixed_tap, _ = run_amd_q80_hcmix_wmma_dyn(
+          ds_a, blk.hc_attn.up.packed, xn, blk.hc_attn.count, blk.hc_attn.dim, blk.hc_attn.low_rank,
+          out_f16=True, save_mixed=(i in cap_set), mixed_dtype=aux_dtype,
+        )
+      else:
+        up_a = blk.hc_attn.up(ds_a)
+        h_attn, mixed_tap, _ = run_amd_hc_mix_rmsnorm_dyn(
+          up_a, xn, blk.hc_attn.count, blk.hc_attn.dim,
+          an_w, an_eps,
+          out_f16=True, save_mixed=(i in cap_set), mixed_dtype=aux_dtype,
+        )
       if mixed_tap is not None:
         captured.append(mixed_tap)
 
@@ -360,7 +372,6 @@ def _prefill_trunk_with_taps(
 
       di_f = blk.hc_ffn.down_inject(xn.flatten(2))
       ds_f = run_amd_hc_down_silu_f16_dyn(di_f, blk.hc_ffn.low_rank, blk.hc_ffn.count)
-      up_f = blk.hc_ffn.up(ds_f)
       sh_gl_w = (
         blk.ffn_gate_inp_shexp["weight"]
         if (hasattr(blk, "ffn_gate_shexp") and hasattr(blk, "ffn_gate_inp_shexp") and not blk.config.expert_latent_dim)
@@ -368,11 +379,22 @@ def _prefill_trunk_with_taps(
       )
       fn_w = getattr(blk.ffn_norm, "weight", None)
       fn_eps = float(getattr(blk.ffn_norm, "eps", 1e-6))
-      h_ffn, _, sh_gl_pre = run_amd_hc_mix_rmsnorm_dyn(
-        up_f, xn, blk.hc_ffn.count, blk.hc_ffn.dim,
-        fn_w, fn_eps,
-        out_f16=True, save_mixed=False, dot_w=sh_gl_w,
-      )
+      if (
+        _fuse_hc_up_mix and fn_w is None
+        and getattr(blk.hc_ffn.up, "ggml_type", None) == 8 and hasattr(blk.hc_ffn.up, "packed")
+        and blk.hc_ffn.count == 4 and blk.hc_ffn.low_rank % 64 == 0 and blk.hc_ffn.dim % 16 == 0
+      ):
+        h_ffn, _, sh_gl_pre = run_amd_q80_hcmix_wmma_dyn(
+          ds_f, blk.hc_ffn.up.packed, xn, blk.hc_ffn.count, blk.hc_ffn.dim, blk.hc_ffn.low_rank,
+          out_f16=True, save_mixed=False, dot_w=sh_gl_w,
+        )
+      else:
+        up_f = blk.hc_ffn.up(ds_f)
+        h_ffn, _, sh_gl_pre = run_amd_hc_mix_rmsnorm_dyn(
+          up_f, xn, blk.hc_ffn.count, blk.hc_ffn.dim,
+          fn_w, fn_eps,
+          out_f16=True, save_mixed=False, dot_w=sh_gl_w,
+        )
 
       tok_arg = t if hasattr(blk, "ffn_gate_tid2eid") else None
       try:
@@ -706,7 +728,7 @@ class DFlash2SpeculativeRunner:
         if self.kv_offloaded_apu:
           self.sparse_chunk_size = min(self.chunk_size, 128 if self.max_context <= 32768 else 64)
         else:
-          self.sparse_chunk_size = min(self.chunk_size, 512 if self.max_context <= 32768 else 256)
+          self.sparse_chunk_size = min(self.chunk_size, int(os.environ.get("QWEN4_SPARSE_CHUNK_CAP", "1024" if self.max_context <= 32768 else "512")))
       else:
         if self.kv_offloaded_apu:
           self.sparse_chunk_size = min(self.chunk_size, 32 if self.max_context <= 32768 else 16)

@@ -124,6 +124,8 @@ class LiveBufferRegistry:
     self.slot_by_uop: dict[UOp, dict[str, Any]] = {}
     self.file_by_buf: dict[int, dict[str, Any]] = {}
     self.file_by_uop: dict[UOp, dict[str, Any]] = {}
+    self.st_by_buf: dict[int, dict[str, Any]] = {}
+    self.st_by_uop: dict[UOp, dict[str, Any]] = {}
     self.shared_slot_specs: dict[str, dict[str, Any]] = {}
 
   @staticmethod
@@ -237,10 +239,41 @@ class LiveBufferRegistry:
     rs = self.slot_by_uop.get(ub) or (self.slot_by_buf.get(id(b)) if b is not None else None)
     return gb, rs
 
+  def register_safetensors(
+    self,
+    obj: Any,
+    tensors: list[str],
+    nbytes: int,
+    transform: str = "none",
+    *,
+    byte_offset: int = 0,
+    **extra: Any,
+  ) -> bool:
+    buf, uop = self._extract_buf_and_uop(obj)
+    if buf is None and (uop is None or uop.op is not Ops.BUFFER):
+      return False
+    meta: dict[str, Any] = {
+      "tensors": list(tensors),
+      "byte_offset": int(byte_offset),
+      "nbytes": int(nbytes),
+      "transform": str(transform),
+    }
+    meta.update(extra)
+    if buf is not None:
+      self.st_by_buf[id(buf)] = meta
+    if uop is not None:
+      self.st_by_uop[uop] = meta
+    return True
+
   def lookup_file_binding(self, u: UOp) -> dict[str, Any] | None:
     ub = u.base
     b = _safe_uop_buffer(ub)
     return self.file_by_uop.get(ub) or (self.file_by_buf.get(id(b)) if b is not None else None)
+
+  def lookup_safetensors(self, u: UOp) -> dict[str, Any] | None:
+    ub = u.base
+    b = _safe_uop_buffer(ub)
+    return self.st_by_uop.get(ub) or (self.st_by_buf.get(id(b)) if b is not None else None)
 
 
 def index_qwen4_engine_buffers(
@@ -280,18 +313,23 @@ def index_qwen4_engine_buffers(
         if getattr(proj, "tensor", None) is not None:
           reg.register_slot(proj.tensor, sname, "moe_ram_bank", rdev, proj.raw_bytes, host=True, uncached=False, cpu_access=True)
         v_sname = f"moe_vram_bank_{g_idx}_{pi}" if multi else f"moe_vram_bank_{pi}"
-        projs_meta.append({
+        p_entry: dict[str, Any] = {
           "idx": pi,
           "name": pname,
           "ggml_type": int(proj.ggml_type),
           "expert_bytes": int(proj.expert_bytes),
           "vram_slot": v_sname,
           "ram_slot": sname,
-        })
+        }
+        if int(proj.ggml_type) >= 1000:
+          p_entry["source_format"] = "exl3_packed_proj"
+          p_entry["exl3_k"] = (int(proj.ggml_type) - 1000) / 2.0
+          p_entry["hf_proj"] = f"{pname}_proj"
+        projs_meta.append(p_entry)
       projs_meta.sort(key=lambda x: x["idx"])
       vdev_norm = "AMD:0" if str(bank.vram_device).startswith("NULL") else Device.canonicalize(str(bank.vram_device))
       rdev_norm = "AMD:0" if str(bank.ram_device).startswith("NULL") else Device.canonicalize(str(bank.ram_device))
-      moe_banks_meta.append({
+      bank_entry: dict[str, Any] = {
         "group_id": int(bank.group_id),
         "layer_ids": [int(l) for l in bank.layer_ids],
         "n_vram_slots": int(bank.n_vram_slots),
@@ -300,7 +338,12 @@ def index_qwen4_engine_buffers(
         "vram_device": vdev_norm,
         "ram_device": rdev_norm,
         "projs": projs_meta,
-      })
+      }
+      if projs_meta and projs_meta[0].get("source_format") == "exl3_packed_proj":
+        bank_entry["source_format"] = "exl3_packed_proj"
+        bank_entry["exl3_k"] = projs_meta[0]["exl3_k"]
+        bank_entry["expert_bytes"] = projs_meta[0]["expert_bytes"]
+      moe_banks_meta.append(bank_entry)
 
     # Register top-level coherent control buffers
     for attr, sname, skind in [
@@ -451,7 +494,21 @@ def index_qwen4_engine_buffers(
   if model is not None:
     for i, blk in enumerate(getattr(model, "blk", [])):
       _register_block_states(blk, i)
-    _walk_weights(model, "", model_key_to_gguf, set())
+    exl3_bindings = getattr(model, "_exl3_st_bindings", None)
+    if exl3_bindings:
+      for t_obj, sb in exl3_bindings:
+        backing = _find_backing_buffer_uop(t_obj.uop) if isinstance(t_obj, Tensor) else None
+        extra = {k: v for k, v in sb.items() if k not in ("tensors", "nbytes", "transform", "byte_offset")}
+        reg.register_safetensors(
+          backing if backing is not None else t_obj,
+          sb["tensors"],
+          sb["nbytes"],
+          sb.get("transform", "none"),
+          byte_offset=sb.get("byte_offset", 0),
+          **extra,
+        )
+    if gguf_entries:
+      _walk_weights(model, "", model_key_to_gguf, set())
     if hasattr(model, "_packed_tok_embd") and model._packed_tok_embd is not None and "token_embd.weight" in gguf_entries:
       disk_nb, _, typ = gguf_entries["token_embd.weight"]
       reg.register_gguf(model._packed_tok_embd[0], "token_embd.weight", disk_nb, typ)
@@ -685,7 +742,7 @@ def annotate_and_finalize_graph(
 
   stats = {
     "gguf_bound": 0, "gguf_padded_zero_tail": 0, "realize_fp16": 0,
-    "file_bound": 0, "runtime_slots": 0, "init_const": 0, "scratch": 0, "unresolved": 0,
+    "safetensors_bound": 0, "file_bound": 0, "runtime_slots": 0, "init_const": 0, "scratch": 0, "unresolved": 0,
   }
   gpu_only = gpu_only_slots or set()
   unresolved_info: list[dict[str, Any]] = []
@@ -746,6 +803,15 @@ def annotate_and_finalize_graph(
             b["cpu_access"] = bool(b.get("cpu_access", False) or spec.get("cpu_access", False))
           stats["runtime_slots"] += 1
           continue
+        sb = registry.lookup_safetensors(hu)
+        if sb is not None:
+          b["role"] = f"safetensors:{sb['tensors'][0]}"
+          b["safetensors_binding"] = {k: v for k, v in sb.items() if k != "host"}
+          if sb.get("host"):
+            b["host"] = True
+            b["cpu_access"] = True
+          stats["safetensors_bound"] += 1
+          continue
         fb = registry.lookup_file_binding(hu)
         if fb is not None:
           b["role"] = f"file:{fb['name']}"
@@ -804,6 +870,9 @@ def annotate_and_finalize_graph(
 
 def _extract_ple_config(engine: Any) -> dict[str, Any] | None:
   model = getattr(engine, "model", None)
+  exl3_ple = getattr(model, "_exl3_ple_meta", None) if model is not None else None
+  if exl3_ple is not None:
+    return dict(exl3_ple)
   cfg = getattr(model, "config", None) if model is not None else None
   ple = getattr(cfg, "ple", None) if cfg is not None else None
   if ple is None:
@@ -924,12 +993,18 @@ def export_from_qwen4_engine(
   rewind_recs: dict[int, tuple[UOp, Any]] | None = None,
   n_draft: int = 2,
   device_map: dict[str, str] | None = None,
+  exl3_dir: str | Path | None = None,
 ) -> dict[str, Any]:
   """Export captured `prefill` + `draft(1..K+1)` + `verify` + `rewind(1..K)` TinyJits from a live `Qwen4Engine`."""
   out = Path(out_dir)
   out.mkdir(parents=True, exist_ok=True)
-  gguf_path = str(Path(gguf_path).resolve())
-  entries = _parse_gguf_entries(gguf_path)
+  eff_exl3 = exl3_dir or getattr(getattr(engine, "model", None), "_exl3_dir", None)
+  if eff_exl3 is not None:
+    gguf_path_s = ""
+    entries: dict[str, tuple[int, tuple[int, ...], int]] = {}
+  else:
+    gguf_path_s = str(Path(gguf_path).resolve())
+    entries = _parse_gguf_entries(gguf_path_s)
   registry = index_qwen4_engine_buffers(engine, entries, runner=runner)
 
   sub_stats: dict[str, Any] = {}
@@ -989,9 +1064,9 @@ def export_from_qwen4_engine(
   eng_json: dict[str, Any] = {
     "format_version": 1,
     "name": "qwen4_35b_live_40L_engine",
-    "gguf_path": gguf_path,
+    "gguf_path": gguf_path_s,
     "dim": 2048,
-    "n_layers": 40,
+    "n_layers": len(getattr(getattr(engine, "model", None), "blk", [])) or 40,
     "n_experts": 256,
     "k_active": 8,
     "n_draft": n_draft,
@@ -1013,6 +1088,11 @@ def export_from_qwen4_engine(
   ple_cfg = _extract_ple_config(engine)
   if ple_cfg is not None:
     eng_json["ple"] = ple_cfg
+  if eff_exl3 is not None:
+    eng_json["weight_format"] = "exl3_safetensors"
+    eng_json["exl3_dir"] = str(Path(eff_exl3).resolve())
+    eng_json["gdn_repeat_interleave"] = True
+    eng_json["kv_q8"] = bool(int(os.environ.get("QWEN4_KV_Q8", "0")))
   if prefill_dir_rel is not None:
     eng_json["prefill_dir"] = prefill_dir_rel
   (out / "engine.json").write_text(json.dumps(eng_json, indent=2))
@@ -1051,12 +1131,18 @@ def export_dflash2_from_qwen4_engine(
   n_draft: int = 3,
   compact_m: int = 32,
   device_map: dict[str, str] | None = None,
+  exl3_dir: str | Path | None = None,
 ) -> dict[str, Any]:
   """Export complete zero-Python DFlash-2 bundle (4K..32K dense+sparse QSA, single-K or dynamic-K)."""
   out = Path(out_dir)
   out.mkdir(parents=True, exist_ok=True)
-  gguf_path = str(Path(gguf_path).resolve())
-  entries = _parse_gguf_entries(gguf_path)
+  eff_exl3 = exl3_dir or getattr(getattr(engine, "model", None), "_exl3_dir", None)
+  if eff_exl3 is not None:
+    gguf_path_s = ""
+    entries: dict[str, tuple[int, tuple[int, ...], int]] = {}
+  else:
+    gguf_path_s = str(Path(gguf_path).resolve())
+    entries = _parse_gguf_entries(gguf_path_s)
   registry = index_qwen4_engine_buffers(engine, entries, runner=runner, out_dir=out)
 
   extra_ks = sorted(extra_k_recs.keys()) if extra_k_recs else []
@@ -1461,9 +1547,9 @@ def export_dflash2_from_qwen4_engine(
     "format_version": 1,
     "name": f"qwen4_35b_dflash2_k{n_draft}_engine",
     "drafter": "dflash2",
-    "gguf_path": gguf_path,
+    "gguf_path": gguf_path_s,
     "dim": 2048,
-    "n_layers": 40,
+    "n_layers": len(getattr(getattr(engine, "model", None), "blk", [])) or 40,
     "n_experts": 256,
     "k_active": 8,
     "n_draft": n_draft,
@@ -1513,6 +1599,11 @@ def export_dflash2_from_qwen4_engine(
     eng_json["verify_greedy_sparse_dir"] = primary_kb["verify_greedy_sparse_dir"]
   if tree_json_fields:
     eng_json.update(tree_json_fields)
+  if eff_exl3 is not None:
+    eng_json["weight_format"] = "exl3_safetensors"
+    eng_json["exl3_dir"] = str(Path(eff_exl3).resolve())
+    eng_json["gdn_repeat_interleave"] = True
+    eng_json["kv_q8"] = bool(int(os.environ.get("QWEN4_KV_Q8", "0")))
   ple_cfg = _extract_ple_config(engine)
   if ple_cfg is not None:
     eng_json["ple"] = ple_cfg
@@ -1686,12 +1777,347 @@ def export_synthetic_2L_qwen4_bundle(out_dir: str | Path, gguf_path: str | Path)
   return eng_json
 
 
+def export_synthetic_2L_exl3_bundle(out_dir: str | Path) -> dict[str, Any]:
+  """Pure-CPU (`DEV=NULL:HIP:gfx1102`) end-to-end verification of a REAL 2-layer EXL3 Qwen4 bundle:
+    - Generates a real 2L EXL3 safetensors fixture (`model-00001-of-00001.safetensors` + `ngram_embedding.safetensors`)
+      with Layer 0 = GDN + PLE (`K=7` dense, `K=3.5` MoE) and Layer 1 = QSA + Indexer (`K=7` dense, `K=3.5` MoE),
+      `lm_head` (`K=5`), `embed_tokens` (`K=6`), and `hc_attn`/`hc_ffn`/`output_hc` (`F16 -> Q8_0`).
+    - Loads via `load_exclusive_exl3_model` into 1 uniform `ExclusiveMoECache` bank.
+    - Captures & exports REAL `prefill(T=32)`, `verify(T=4)`, `verify_tree(T=8)`, and `draft(T=3)` `@TinyJit` graphs
+      on `DEV=NULL:HIP:gfx1102` (compiling REAL `gfx1102` HIP kernels via `comgr`, ZERO GPU access!).
+    - Verifies `0` unresolved buffers across all 4 graphs, all `safetensors_binding` transforms present,
+      and valid `engine.json` (`weight_format=exl3_safetensors`, `source_format=exl3_packed_proj`, `ple.format=exl3_ngram_trellis`).
+  """
+  import struct as _struct
+  import tempfile as _tempfile
+  from types import SimpleNamespace
+  from exl3_safetensors import write_safetensors_file
+  from exl3_model import load_exclusive_exl3_model
+  from exclusive_moe_cache import ExclusiveCacheConfig
+  from hcq_lab.rdna3_tree_kernels import encode_tree_meta_u32, pack_tree_meta_hl_dfs
+  from mtp_qwen4 import _GDNBuffers, _PLEBuffers, _embed_tokens, _project_logits
+
+  out = Path(out_dir)
+  out.mkdir(parents=True, exist_ok=True)
+  dev = Device.DEFAULT
+
+  DIM = 2048
+  HIDDEN = 512
+  N_EXP = 32
+  K_ACT = 8
+  VOCAB = 256
+  MAX_CTX = 256
+  N_HEADS = 16
+  N_KV_HEADS = 2
+  HEAD_DIM = 256
+  HC_COUNT = 4
+  HC_LR = 256
+
+  with _tempfile.TemporaryDirectory(prefix="exl3_synth_2L_") as td:
+    fdir = Path(td)
+    cfg_json = {
+      "text_config": {
+        "model_type": "qwen4_moe_text",
+        "hidden_size": DIM,
+        "moe_intermediate_size": HIDDEN,
+        "shared_expert_intermediate_size": HIDDEN,
+        "num_attention_heads": N_HEADS,
+        "num_key_value_heads": N_KV_HEADS,
+        "head_dim": HEAD_DIM,
+        "rms_norm_eps": 1e-6,
+        "vocab_size": VOCAB,
+        "num_hidden_layers": 2,
+        "num_experts": N_EXP,
+        "num_experts_per_tok": K_ACT,
+        "eos_token_id": 2,
+        "hc_count": HC_COUNT,
+        "hc_lowrank": HC_LR,
+        "indexer_n_heads": 4,
+        "indexer_head_dim": 128,
+        "indexer_budget": 2048,
+        "indexer_compress_ratio": 4,
+        "linear_conv_kernel_dim": 4,
+        "linear_key_head_dim": 128,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_value_head_dim": 128,
+        "output_gate_type": "sigmoid",
+        "ple_conv_kernel_size": 4,
+        "ple_embed_dim": DIM,
+        "ple_layer_ids": [1],
+        "layer_types": ["linear_attention", "full_attention"],
+        "rope_parameters": {"rope_theta": 10000000.0, "partial_rotary_factor": 0.25},
+      }
+    }
+    (fdir / "config.json").write_text(json.dumps(cfg_json), encoding="utf-8")
+
+    # Build model-00001-of-00001.safetensors
+    tensors: dict[str, tuple[str, tuple[int, ...], bytes]] = {}
+    def _add_exl3(pfx: str, in_f: int, out_f: int, bpw: float) -> None:
+      tw = int(round(bpw * 16))
+      tr_shape = (in_f // 16, out_f // 16, tw)
+      tensors[f"{pfx}.trellis"] = ("I16", tr_shape, bytes(tr_shape[0] * tr_shape[1] * tr_shape[2] * 2))
+      tensors[f"{pfx}.suh"] = ("F16", (in_f,), bytes(in_f * 2))
+      tensors[f"{pfx}.svh"] = ("F16", (out_f,), bytes(out_f * 2))
+      tensors[f"{pfx}.mul1"] = ("U32", (1,), _struct.pack("<I", 0x83DCD12D))
+
+    def _add_hc(pfx: str, with_inject: bool) -> None:
+      tensors[f"{pfx}.hc_norm.weight"] = ("F16", (HC_COUNT * DIM,), bytes(HC_COUNT * DIM * 2))
+      tensors[f"{pfx}.input_mix_weight_down.weight"] = ("F16", (HC_LR, HC_COUNT * DIM), bytes(HC_LR * HC_COUNT * DIM * 2))
+      tensors[f"{pfx}.input_mix_weight_up.weight"] = ("F16", (HC_COUNT * DIM, HC_LR), bytes(HC_COUNT * DIM * HC_LR * 2))
+      if with_inject:
+        tensors[f"{pfx}.block_inject_weight.weight"] = ("F16", (HC_COUNT, HC_COUNT * DIM), bytes(HC_COUNT * HC_COUNT * DIM * 2))
+
+    # Top-level embed_tokens (K=6, 8x256 -> 776 u16/row), lm_head (K=5), output_hc
+    tensors["model.language_model.embed_tokens.trellis"] = ("I16", (VOCAB, 776), bytes(VOCAB * 776 * 2))
+    tensors["model.language_model.embed_tokens.signs"] = ("F16", (8, 256), bytes(8 * 256 * 2))
+    _add_exl3("lm_head", DIM, VOCAB, 5.0)
+    _add_hc("model.language_model.hyper_connection_mixer", with_inject=False)
+
+    for li, ltype in ((0, "linear_attention"), (1, "full_attention")):
+      lp = f"model.language_model.layers.{li}"
+      _add_hc(f"{lp}.attn_hyper_connection", with_inject=True)
+      _add_hc(f"{lp}.mlp_hyper_connection", with_inject=True)
+      if ltype == "linear_attention":
+        _add_exl3(f"{lp}.linear_attn.in_proj_qkv", DIM, 8192, 7.0)
+        _add_exl3(f"{lp}.linear_attn.in_proj_z", DIM, 4096, 7.0)
+        _add_exl3(f"{lp}.linear_attn.out_proj", 4096, DIM, 7.0)
+        tensors[f"{lp}.linear_attn.in_proj_a.weight"] = ("F16", (32, DIM), bytes(32 * DIM * 2))
+        tensors[f"{lp}.linear_attn.in_proj_b.weight"] = ("F16", (32, DIM), bytes(32 * DIM * 2))
+        tensors[f"{lp}.linear_attn.conv1d.weight"] = ("BF16", (8192, 1, 4), bytes(8192 * 4 * 2))
+        tensors[f"{lp}.linear_attn.A_log"] = ("BF16", (32,), bytes(32 * 2))
+        tensors[f"{lp}.linear_attn.dt_bias"] = ("BF16", (32,), bytes(32 * 2))
+        tensors[f"{lp}.linear_attn.norm.weight"] = ("BF16", (128,), bytes(128 * 2))
+      else:
+        _add_exl3(f"{lp}.self_attn.q_proj", DIM, 8192, 7.0)
+        _add_exl3(f"{lp}.self_attn.k_proj", DIM, 512, 7.0)
+        _add_exl3(f"{lp}.self_attn.v_proj", DIM, 512, 7.0)
+        _add_exl3(f"{lp}.self_attn.o_proj", 4096, DIM, 7.0)
+        _add_exl3(f"{lp}.self_attn.indexer.index_qk_proj", DIM, 640, 7.0)
+        tensors[f"{lp}.self_attn.q_norm.weight"] = ("BF16", (256,), bytes(256 * 2))
+        tensors[f"{lp}.self_attn.k_norm.weight"] = ("BF16", (256,), bytes(256 * 2))
+        tensors[f"{lp}.self_attn.indexer.q_layernorm.weight"] = ("BF16", (128,), bytes(128 * 2))
+        tensors[f"{lp}.self_attn.indexer.k_layernorm.weight"] = ("BF16", (128,), bytes(128 * 2))
+      if li == 0:
+        tensors[f"{lp}.ple.conv1d.weight"] = ("F16", (8192, 1, 4), bytes(8192 * 4 * 2))
+        tensors[f"{lp}.ple.key_proj.weight"] = ("F16", (8192, DIM), bytes(8192 * DIM * 2))
+        tensors[f"{lp}.ple.value_proj.weight"] = ("F16", (DIM, DIM), bytes(DIM * DIM * 2))
+        tensors[f"{lp}.ple.norm_conv.weight"] = ("BF16", (8192,), bytes(8192 * 2))
+        tensors[f"{lp}.ple.norm_key.weight"] = ("BF16", (8192,), bytes(8192 * 2))
+        tensors[f"{lp}.ple.norm_query.weight"] = ("BF16", (8192,), bytes(8192 * 2))
+      tensors[f"{lp}.mlp.gate.weight"] = ("F16", (N_EXP, DIM), bytes(N_EXP * DIM * 2))
+      tensors[f"{lp}.mlp.shared_expert_gate.weight"] = ("F16", (1, DIM), bytes(DIM * 2))
+      _add_exl3(f"{lp}.mlp.shared_expert.gate_proj", DIM, HIDDEN, 7.0)
+      _add_exl3(f"{lp}.mlp.shared_expert.up_proj", DIM, HIDDEN, 7.0)
+      _add_exl3(f"{lp}.mlp.shared_expert.down_proj", HIDDEN, DIM, 7.0)
+      for eid in range(N_EXP):
+        _add_exl3(f"{lp}.mlp.experts.{eid}.gate_proj", DIM, HIDDEN, 3.5)
+        _add_exl3(f"{lp}.mlp.experts.{eid}.up_proj", DIM, HIDDEN, 3.5)
+        _add_exl3(f"{lp}.mlp.experts.{eid}.down_proj", HIDDEN, DIM, 3.5)
+
+    write_safetensors_file(fdir / "model-00001-of-00001.safetensors", tensors)
+
+    # Build tiny ngram_embedding.safetensors (K=8, 16 heads x 128 dim, 2 shards x 256 rows)
+    ng_pfx = "model.language_model.layers.0.ple.ple_embedding.ngram_embedding"
+    h_vocab = [32] * 16
+    h_offs = [32 * i for i in range(16)]
+    ng_tensors: dict[str, tuple[str, tuple[int, ...], bytes]] = {
+      f"{ng_pfx}.head_bias": ("F16", (16, 128), bytes(16 * 128 * 2)),
+      f"{ng_pfx}.head_offsets": ("I64", (16,), _struct.pack("<16q", *h_offs)),
+      f"{ng_pfx}.head_vocab_sizes": ("I64", (16,), _struct.pack("<16q", *h_vocab)),
+      f"{ng_pfx}.layer_multipliers": ("I64", (3,), _struct.pack("<3q", 23703573157769, 20109073645365, 8052911324071)),
+      f"{ng_pfx}.shard_0.trellis": ("I16", (256, 65), bytes(256 * 65 * 2)),
+      f"{ng_pfx}.shard_1.trellis": ("I16", (256, 65), bytes(256 * 65 * 2)),
+    }
+    write_safetensors_file(fdir / "ngram_embedding.safetensors", ng_tensors)
+
+    # Load REAL 2L EXL3 model via load_exclusive_exl3_model!
+    cache_cfg = ExclusiveCacheConfig(
+      vram_device=dev,
+      ram_device=dev,
+      ram_fallback_device=dev,
+      vram_budget_mb=45.0,
+      sync_swaps=True,
+      max_prefill_chunk=32,
+    )
+    model, kv, cache, ple_tables = load_exclusive_exl3_model(
+      fdir, max_context=MAX_CTX, config=cache_cfg, embed_device=dev, verbose=True,
+    )
+
+    # Pre-populate PLE table rows & init recurrent/KV caches so all state buffers exist!
+    model.blk[0].ple.write_rows([1] * (MAX_CTX + 32), 0, 64, 32)
+    dummy_x = Tensor.zeros(1, 1, DIM, dtype=dtypes.float32, device=dev).realize()
+    for blk in model.blk:
+      blk._init_state(dummy_x)
+      if hasattr(blk, "ple"):
+        blk.ple._init_state(Tensor.zeros(1, 1, HC_COUNT, DIM, dtype=dtypes.float32, device=dev))
+      if hasattr(blk, "cache_kv"):
+        blk.cache_kv.realize()
+      if hasattr(blk, "indexer") and blk.indexer is not None:
+        blk.indexer._init_state(dummy_x)
+        if hasattr(blk.indexer, "cache_kg"): blk.indexer.cache_kg.realize()
+        if hasattr(blk.indexer, "cache_kp"): blk.indexer.cache_kp.realize()
+      for a in ("conv_state", "recurrent_state"):
+        if hasattr(blk, a): getattr(blk, a).realize()
+      if hasattr(blk, "ple") and hasattr(blk.ple, "conv_state"):
+        blk.ple.conv_state.realize()
+
+    # Rollback buffers for T=8 verify_tree
+    gdn_rb = _GDNBuffers(
+      block_idx=0,
+      saved_conv_win=Tensor.zeros(1, 3 + 8, 8192, dtype=dtypes.float32, device=dev).contiguous().realize(),
+      saved_S=Tensor.zeros(1, 32, 128, 128, dtype=dtypes.float32, device=dev).contiguous().realize(),
+      saved_k=Tensor.zeros(1, 32, 8, 128, dtype=dtypes.float32, device=dev).contiguous().realize(),
+      saved_v=Tensor.zeros(1, 32, 8, 128, dtype=dtypes.float32, device=dev).contiguous().realize(),
+      saved_beta=Tensor.zeros(1, 32, 8, dtype=dtypes.float32, device=dev).contiguous().realize(),
+      saved_alpha=Tensor.zeros(1, 32, 8, 1, dtype=dtypes.float32, device=dev).contiguous().realize(),
+      alpha_k=1,
+    )
+    ple_rb = _PLEBuffers(
+      block_idx=0,
+      saved_conv_win=Tensor.zeros(1, 9 + 8, 8192, dtype=dtypes.float32, device=dev).contiguous().realize(),
+    )
+    io_tree_meta = Tensor(
+      encode_tree_meta_u32(pack_tree_meta_hl_dfs([-1, 0, 1, 2, 0, 4, 1, 2], T=8)),
+      dtype=dtypes.uint32, device=dev,
+    ).contiguous().realize()
+    io_tok_pre = Tensor.ones(1, 32, dtype=dtypes.int32, device=dev).contiguous().realize()
+    io_tok_ver = Tensor.ones(1, 4, dtype=dtypes.int32, device=dev).contiguous().realize()
+    io_tok_tree = Tensor.ones(1, 8, dtype=dtypes.int32, device=dev).contiguous().realize()
+    io_tok_drf = Tensor.ones(1, 3, dtype=dtypes.int32, device=dev).contiguous().realize()
+
+    @TinyJit
+    def prefill_step(toks: Tensor, pos: UOp) -> Tensor:
+      x = _embed_tokens(model, toks)
+      xs = x.unsqueeze(2).expand(1, 32, HC_COUNT, DIM).contiguous()
+      for blk in model.blk:
+        xs, _, _ = blk(xs, (pos,), None, toks)
+      h = model.output_hc.mix(xs)[0]
+      return _project_logits(model, h[:, -1:, :], dev).realize()
+
+    @TinyJit
+    def verify_step(toks: Tensor, pos: UOp) -> Tensor:
+      x = _embed_tokens(model, toks)
+      xs = x.unsqueeze(2).expand(1, 4, HC_COUNT, DIM).contiguous()
+      for blk in model.blk:
+        xs, _, _ = blk(xs, (pos,), None, toks)
+      h = model.output_hc.mix(xs)[0]
+      return _project_logits(model, h, dev).realize()
+
+    @TinyJit
+    def verify_tree_step(toks: Tensor, tmeta: Tensor, pos: UOp) -> Tensor:
+      logits = model.forward_verify_tree(
+        toks, pos, tmeta, rb_gdn={0: gdn_rb}, rb_ple={0: ple_rb},
+        sparse_qsa=False, capture_blk_ids=(),
+      )
+      return logits.realize()
+
+    @TinyJit
+    def draft_step(toks: Tensor) -> Tensor:
+      x = _embed_tokens(model, toks)
+      return _project_logits(model, x, dev).realize()
+
+    with AOTRecorder() as rec:
+      for rep in range(3):
+        p = UOp.variable("pos", 0, MAX_CTX - 32).bind(rep * 32)
+        _ = prefill_step(io_tok_pre, p)
+      for rep in range(3):
+        p = UOp.variable("pos", 0, MAX_CTX - 8).bind(32 + rep * 4)
+        _ = verify_step(io_tok_ver, p)
+      for rep in range(3):
+        p = UOp.variable("pos", 0, MAX_CTX - 8).bind(32 + rep * 8)
+        _ = verify_tree_step(io_tok_tree, io_tree_meta, p)
+      for _ in range(3):
+        _ = draft_step(io_tok_drf)
+
+    fake_eng = SimpleNamespace(model=model, cache=cache, mtp_head=None, dflash_head=None)
+    fake_runner = SimpleNamespace(
+      rollback=SimpleNamespace(gdn_bufs={0: gdn_rb}, ple_bufs={0: ple_rb}),
+      tree_meta_buf=SimpleNamespace(t=io_tree_meta),
+    )
+    reg = index_qwen4_engine_buffers(fake_eng, {}, runner=fake_runner)
+
+    dmap = {"NULL": "AMD:0", "NULL:0": "AMD:0"}
+    m_pre = annotate_and_finalize_graph(
+      rec.by_jit[id(prefill_step)].linear, prefill_step.captured, out / "prefill", "qwen4_2L_exl3_prefill_t32", reg,
+      device_map=dmap, input_slot_names={0: ("io_tokens", "io_tokens")}, output_slot_names={0: ("io_prefill_logits", "io_logits")},
+    )
+    m_ver = annotate_and_finalize_graph(
+      rec.by_jit[id(verify_step)].linear, verify_step.captured, out / "verify", "qwen4_2L_exl3_verify_t4", reg,
+      device_map=dmap, input_slot_names={0: ("io_verify_in_tokens", "io_tokens")}, output_slot_names={0: ("io_verify_logits", "io_logits")},
+    )
+    m_tree = annotate_and_finalize_graph(
+      rec.by_jit[id(verify_tree_step)].linear, verify_tree_step.captured, out / "verify_tree_t8", "qwen4_2L_exl3_verify_tree_t8", reg,
+      device_map=dmap, input_slot_names={0: ("io_verify_in_tokens_k7", "io_tokens"), 1: ("io_tree_meta", "io_params")},
+      output_slot_names={0: ("io_verify_tree_logits", "io_logits")},
+    )
+    m_drf = annotate_and_finalize_graph(
+      rec.by_jit[id(draft_step)].linear, draft_step.captured, out / "draft", "qwen4_2L_exl3_draft_t3", reg,
+      device_map=dmap, input_slot_names={0: ("io_df_anchor", "io_tokens")}, output_slot_names={0: ("io_draft_logits", "io_logits")},
+    )
+
+    seen_transforms: set[str] = set()
+    for label, m in (("prefill", m_pre), ("verify", m_ver), ("verify_tree_t8", m_tree), ("draft", m_drf)):
+      assert m["binding_stats"]["unresolved"] == 0, f"{label} has unresolved buffers: {m['binding_stats']}"
+      assert m["binding_stats"]["safetensors_bound"] > 0, f"{label} has 0 safetensors_bound!"
+      for b in m["buffers"]:
+        sb = b.get("safetensors_binding")
+        if sb is not None:
+          seen_transforms.add(sb["transform"])
+
+    expected_xforms = {"none", "f16_to_q8_0", "concat_f16", "f16_to_f32", "f16_to_f32_add1", "bf16_to_f32", "bf16_to_f32_add1", "neg_exp_bf16_to_f32"}
+    assert expected_xforms.issubset(seen_transforms), f"missing transforms: {expected_xforms - seen_transforms} (got {seen_transforms})"
+
+    eng_json = {
+      "format_version": 1,
+      "name": "qwen4_2L_synthetic_exl3_engine",
+      "weight_format": "exl3_safetensors",
+      "exl3_dir": str(fdir),
+      "gguf_path": "",
+      "gdn_repeat_interleave": True,
+      "kv_q8": bool(int(os.environ.get("QWEN4_KV_Q8", "0"))),
+      "dim": DIM,
+      "n_layers": 2,
+      "n_experts": N_EXP,
+      "k_active": K_ACT,
+      "vocab_size": VOCAB,
+      "max_context": MAX_CTX,
+      "prefill_dir": "prefill",
+      "verify_dir": "verify",
+      "verify_tree_dir": "verify_tree_t8",
+      "draft_dir": "draft",
+      "ple": _extract_ple_config(fake_eng),
+      "state_buffers": _extract_state_buffers(reg),
+      "shared_slots": list(reg.shared_slot_specs.values()),
+      "moe_banks": getattr(reg, "moe_banks_meta", []),
+      "sub_stats": {
+        "prefill": {"stats": m_pre["stats"], "bindings": m_pre["binding_stats"]},
+        "verify": {"stats": m_ver["stats"], "bindings": m_ver["binding_stats"]},
+        "verify_tree_t8": {"stats": m_tree["stats"], "bindings": m_tree["binding_stats"]},
+        "draft": {"stats": m_drf["stats"], "bindings": m_drf["binding_stats"]},
+      },
+    }
+    assert eng_json["moe_banks"][0]["source_format"] == "exl3_packed_proj"
+    assert eng_json["moe_banks"][0]["exl3_k"] == 3.5
+    assert eng_json["ple"]["format"] == "exl3_ngram_trellis"
+    (out / "engine.json").write_text(json.dumps(eng_json, indent=2))
+    cache.close()
+    for pt in ple_tables:
+      pt.close()
+    model._exl3_store_ref.close()
+    print(f"[export_live_qwen4_aot] Exported 4-graph synthetic 2L EXL3 bundle -> {out} (transforms={sorted(seen_transforms)})")
+    print(json.dumps(eng_json["sub_stats"], indent=2))
+    return eng_json
+
+
 def main() -> None:
   ap = argparse.ArgumentParser(description="Export Qwen4-35B-A3B TinyJit graphs to zero-Python Rust AOT bundle")
   ap.add_argument("--test-synthetic-2L", type=str, help="Pure-CPU export of 3-graph synthetic 2L qwen4exp bundle")
+  ap.add_argument("--test-synthetic-2L-exl3", type=str, help="Pure-CPU (DEV=NULL:HIP:gfx1102) export of 4-graph synthetic 2L EXL3 bundle")
   ap.add_argument("--live", action="store_true", help="Capture & export a live 40-layer Qwen4Engine (requires GPU lock)")
   ap.add_argument("--out-dir", type=str, default="/home/user/qwen4-aot-40L", help="Output bundle dir for --live")
   ap.add_argument("--gguf", type=str, default="/home/user/models/qwen4-35b/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf")
+  ap.add_argument("--exl3-dir", type=str, default=None, help="Optional EXL3 safetensors directory (turboderp/Qwen4-35B-A3B-exl3); keeps --gguf intact")
   ap.add_argument("--drafter", choices=("mtp", "dflash2"), default="mtp")
   ap.add_argument("--max-context", type=int, default=4096, help="Max context window (e.g. 32768 for 32K dense+sparse export)")
   ap.add_argument("--kv-device", type=str, default="AMD:0", help="QSA KV cache placement (e.g. AMD:0 or AMD:0:host)")
@@ -1711,6 +2137,10 @@ def main() -> None:
 
   if args.test_synthetic_2L:
     export_synthetic_2L_qwen4_bundle(args.test_synthetic_2L, args.gguf)
+    return
+
+  if args.test_synthetic_2L_exl3:
+    export_synthetic_2L_exl3_bundle(args.test_synthetic_2L_exl3)
     return
 
   if args.live and args.drafter == "dflash2":
@@ -1736,8 +2166,9 @@ def main() -> None:
       dflash_kv_window=args.dflash_kv_window,
       dflash_dynamic_k=dyn_k,
       dflash_dynamic_k_thresh=args.dynamic_k_thresh,
+      exl3_dir=args.exl3_dir,
     )
-    eng = Qwen4Engine.from_gguf(cfg, verbose=True)
+    eng = Qwen4Engine.from_exl3(cfg, verbose=True) if args.exl3_dir else Qwen4Engine.from_gguf(cfg, verbose=True)
     runner = eng.get_runner(vk)
     dflash = runner.dflash
     k_choices = list(runner.dynamic_k_choices)
@@ -2107,6 +2538,7 @@ def main() -> None:
       dynamic_k_thresh=args.dynamic_k_thresh,
       n_draft=vk,
       compact_m=compact_m,
+      exl3_dir=args.exl3_dir,
     )
     dt = time.perf_counter() - t0
     k_str = ",".join(str(x) for x in k_choices)
@@ -2128,8 +2560,9 @@ def main() -> None:
       kv_device=args.kv_device,
       chunk_size=args.chunk_size,
       n_draft=(args.verify_k if args.verify_k is not None else args.drafts),
+      exl3_dir=args.exl3_dir,
     )
-    eng = Qwen4Engine.from_gguf(cfg, verbose=True)
+    eng = Qwen4Engine.from_exl3(cfg, verbose=True) if args.exl3_dir else Qwen4Engine.from_gguf(cfg, verbose=True)
     runner = eng.get_runner(args.drafts)
     prompt_ids = eng.encode("Write a Rust LRU cache.")
     # Run 2 short sessions under AOTRecorder so prefill_jits, draft_all_jits, verify_jits,
@@ -2191,6 +2624,7 @@ def main() -> None:
       verify_rec=(rec.by_jit[id(ver_jit)].linear, ver_jit.captured),
       rewind_recs=rewind_by_nk,
       n_draft=args.drafts,
+      exl3_dir=args.exl3_dir,
     )
     dt = time.perf_counter() - t0
     print(f"[export_live_qwen4_aot] Live 40L export complete in {dt:.1f}s -> {args.out_dir}", flush=True)

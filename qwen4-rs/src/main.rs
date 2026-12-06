@@ -254,7 +254,7 @@ fn cmd_inspect_gguf(gguf_path: &Path) -> Result<(), String> {
 
 fn cmd_tokenize(gguf_path: &Path, text: &str) -> Result<(), String> {
     let t0 = Instant::now();
-    let tok = tokenizer::Qwen4Tokenizer::from_gguf(gguf_path)?;
+    let tok = tokenizer::Qwen4Tokenizer::from_path(gguf_path)?;
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let t1 = Instant::now();
     let ids = tok.encode(text)?;
@@ -352,6 +352,14 @@ fn cmd_run_engine(args: &[String], stream_stdout: bool) -> Result<(), String> {
                 gcfg.profile_verify = true;
                 i += 1;
             }
+            "--profile-draft" => {
+                gcfg.profile_draft = true;
+                i += 1;
+            }
+            "--profile-prefill" => {
+                gcfg.profile_prefill = true;
+                i += 1;
+            }
             "--pld" => {
                 gcfg.pld_enabled = true;
                 i += 1;
@@ -359,6 +367,21 @@ fn cmd_run_engine(args: &[String], stream_stdout: bool) -> Result<(), String> {
             "--pld-ngram" if i + 1 < args.len() => {
                 gcfg.pld_enabled = true;
                 gcfg.pld_ngram = args[i + 1].parse::<usize>().map_err(|e| e.to_string())?.max(1);
+                i += 2;
+            }
+            "--pld-min-ngram" if i + 1 < args.len() => {
+                gcfg.pld_enabled = true;
+                gcfg.pld_min_ngram = args[i + 1].parse::<usize>().map_err(|e| e.to_string())?.max(1);
+                i += 2;
+            }
+            "--pld-confirmed-3gram" => {
+                gcfg.pld_enabled = true;
+                gcfg.pld_confirmed_3gram = true;
+                i += 1;
+            }
+            "--pld-k7-min-mlen" if i + 1 < args.len() => {
+                gcfg.pld_enabled = true;
+                gcfg.pld_k7_min_mlen = args[i + 1].parse::<usize>().map_err(|e| e.to_string())?.max(3);
                 i += 2;
             }
             "--tree-verify" => {
@@ -404,6 +427,8 @@ fn cmd_run_engine(args: &[String], stream_stdout: bool) -> Result<(), String> {
         let mut wcfg = gcfg.clone();
         wcfg.seed = gcfg.seed.wrapping_add(1000);
         wcfg.profile_verify = false;
+        wcfg.profile_draft = false;
+        wcfg.profile_prefill = false;
         let wst = eng.generate_with_config(&warm_chat, warmup_tokens, false, &wcfg)?;
         eprintln!(
             "[qwen4-rs warmup] {} tok in {} rnds ({:.1} tok/s, ple={:.2} ms [hr={:.1}%], {} moe swaps [hr={:.1}%])",
@@ -452,7 +477,7 @@ fn cmd_run_engine(args: &[String], stream_stdout: bool) -> Result<(), String> {
 fn cmd_serve(args: &[String]) -> Result<(), String> {
     if args.len() < 5 {
         return Err(
-            "usage: qwen4-rs --serve <HOST:PORT> <engine_dir> <gguf_path> [--model-id <name>] [--warmup-tokens <n>] [--temperature <f32>] [--top-p <f32>] [--top-k <n>] [--min-p <f32>] [--max-tokens <n>] [--moe-swaps <n>] [--dynamic-k <3,5,7[@0.35,0.65]>] [--dynamic-k-thresh <f64[,f64]>] [--dynamic-k-streak <n>] [--tree-verify [4|6|8|4,6|4,8|6,8|3,8|3,6,8|4,6,8[@0.35,0.45]]] [--pld] [--pld-ngram <n>] [--vram-extra-mb <n>] [--gtt-2hop] [--no-block-verification]".to_string()
+            "usage: qwen4-rs --serve <HOST:PORT|unix:///path.sock> <engine_dir> <gguf_path> [--model-id <name>] [--warmup-tokens <n>] [--temperature <f32>] [--top-p <f32>] [--top-k <n>] [--min-p <f32>] [--max-tokens <n>] [--moe-swaps <n>] [--dynamic-k <3,5,7[@0.35,0.65]>] [--dynamic-k-thresh <f64[,f64]>] [--dynamic-k-streak <n>] [--tree-verify [4|6|8|4,6|4,8|6,8|3,8|3,6,8|4,6,8[@0.35,0.45]]] [--pld] [--pld-ngram <n>] [--pld-confirmed-3gram] [--vram-extra-mb <n>] [--gtt-2hop] [--dpm-card <sysfs_path>] [--dpm-idle-secs <n>] [--no-block-verification]".to_string()
         );
     }
     let mut cfg = server::ServerConfig::default();
@@ -535,6 +560,21 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 cfg.pld_ngram = args[i + 1].parse::<usize>().map_err(|e| e.to_string())?.max(1);
                 i += 2;
             }
+            "--pld-min-ngram" if i + 1 < args.len() => {
+                cfg.pld_enabled = true;
+                cfg.pld_min_ngram = args[i + 1].parse::<usize>().map_err(|e| e.to_string())?.max(1);
+                i += 2;
+            }
+            "--pld-confirmed-3gram" => {
+                cfg.pld_enabled = true;
+                cfg.pld_confirmed_3gram = true;
+                i += 1;
+            }
+            "--pld-k7-min-mlen" if i + 1 < args.len() => {
+                cfg.pld_enabled = true;
+                cfg.pld_k7_min_mlen = args[i + 1].parse::<usize>().map_err(|e| e.to_string())?.max(3);
+                i += 2;
+            }
             "--tree-verify" => {
                 if i + 1 < args.len()
                     && !args[i + 1].starts_with('-')
@@ -558,6 +598,14 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             "--no-adaptive-moe-swaps" => {
                 cfg.adaptive_moe_swaps = false;
                 i += 1;
+            }
+            "--dpm-card" if i + 1 < args.len() => {
+                cfg.dpm_card = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--dpm-idle-secs" if i + 1 < args.len() => {
+                cfg.dpm_idle_secs = args[i + 1].parse::<u64>().map_err(|e| e.to_string())?.max(1);
+                i += 2;
             }
             other => return Err(format!("unknown --serve flag '{}'", other)),
         }

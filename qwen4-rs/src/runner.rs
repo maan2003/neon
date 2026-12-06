@@ -5,7 +5,54 @@
 use crate::elf::{self, LoadedHsaco};
 use crate::kfd::{AllocKind, KfdBuffer, KfdRuntime, Pm4Builder, Sdma6Builder};
 use crate::loader::ParallelGgufLoader;
+use crate::exl3::{DenseExl3Job, ParallelExl3Loader, SafetensorsStore};
 use crate::weights::GgufModel;
+
+/// Unified weight source for `AotGraphRunner` & `Qwen4RustEngine` (`GGUF` vs `EXL3 .safetensors`),
+/// keeping existing GGUF bundles 100% untouched while enabling zero-bloat EXL3 loading.
+pub enum ModelWeights {
+    Gguf {
+        model: GgufModel,
+        loader: ParallelGgufLoader,
+    },
+    Exl3 {
+        store: SafetensorsStore,
+        loader: ParallelExl3Loader,
+    },
+}
+
+impl ModelWeights {
+    /// Auto-detect by path (`is_dir()` or `force_exl3` -> `Exl3`, otherwise `Gguf`).
+    pub fn open_auto(path: &Path, force_exl3: bool, workers: usize) -> Result<Self, String> {
+        if force_exl3 || path.is_dir() {
+            let store = SafetensorsStore::open_dir(path)?;
+            let loader = ParallelExl3Loader::new(&store, workers)?;
+            Ok(Self::Exl3 { store, loader })
+        } else {
+            let model = GgufModel::open(path)?;
+            let loader = ParallelGgufLoader::new(&model, workers)?;
+            Ok(Self::Gguf { model, loader })
+        }
+    }
+
+    pub fn is_exl3(&self) -> bool {
+        matches!(self, Self::Exl3 { .. })
+    }
+
+    pub fn as_gguf(&self) -> Option<(&GgufModel, &ParallelGgufLoader)> {
+        match self {
+            Self::Gguf { model, loader } => Some((model, loader)),
+            _ => None,
+        }
+    }
+
+    pub fn as_exl3(&self) -> Option<(&SafetensorsStore, &ParallelExl3Loader)> {
+        match self {
+            Self::Exl3 { store, loader } => Some((store, loader)),
+            _ => None,
+        }
+    }
+}
 use crate::manifest::{
     pack_kernargs, write_scalar_le, BufferMeta, GoldenFile, KernargEntry, Manifest, ManifestOp, SymExpr,
 };
@@ -678,6 +725,7 @@ pub fn rewrite_manifest_gtt_2hop(manifest: &mut Manifest) -> Option<Gtt2HopStats
         init_file: None,
         gguf_binding: None,
         file_binding: None,
+        safetensors_binding: None,
         runtime_slot: None,
     });
 
@@ -1003,6 +1051,7 @@ pub fn is_poolable_vram_scratch(b: &crate::manifest::BufferMeta, output_buf_ids:
         && b.runtime_slot.is_none()
         && b.gguf_binding.is_none()
         && b.file_binding.is_none()
+        && b.safetensors_binding.is_none()
         && b.init_file.is_none()
         && !output_buf_ids.contains(&b.id)
 }
@@ -1093,14 +1142,64 @@ impl AotGraphRunner {
         bundle_dir: &Path,
         gguf: Option<&GgufModel>,
         external_slot_vas: Option<&HashMap<String, u64>>,
+        pool: Option<&mut SharedGraphMemory>,
+        scratch_base_offset_amd0: usize,
+    ) -> Result<Self, String> {
+        let owned_gguf_loader = match gguf {
+            Some(g) => Some(ParallelGgufLoader::new(g, 16)?),
+            None => None,
+        };
+        Self::load_with_pool_internal(
+            rt,
+            bundle_dir,
+            gguf,
+            owned_gguf_loader.as_ref(),
+            None,
+            None,
+            external_slot_vas,
+            pool,
+            scratch_base_offset_amd0,
+        )
+    }
+
+    pub fn load_with_pool_and_weights(
+        rt: &mut KfdRuntime,
+        bundle_dir: &Path,
+        weights: Option<&ModelWeights>,
+        external_slot_vas: Option<&HashMap<String, u64>>,
+        pool: Option<&mut SharedGraphMemory>,
+        scratch_base_offset_amd0: usize,
+    ) -> Result<Self, String> {
+        let (gguf, gguf_loader, exl3_store, exl3_loader) = match weights {
+            Some(ModelWeights::Gguf { model, loader }) => (Some(model), Some(loader), None, None),
+            Some(ModelWeights::Exl3 { store, loader }) => (None, None, Some(store), Some(loader)),
+            None => (None, None, None, None),
+        };
+        Self::load_with_pool_internal(
+            rt,
+            bundle_dir,
+            gguf,
+            gguf_loader,
+            exl3_store,
+            exl3_loader,
+            external_slot_vas,
+            pool,
+            scratch_base_offset_amd0,
+        )
+    }
+
+    fn load_with_pool_internal(
+        rt: &mut KfdRuntime,
+        bundle_dir: &Path,
+        gguf: Option<&GgufModel>,
+        gguf_loader: Option<&ParallelGgufLoader>,
+        exl3_store: Option<&SafetensorsStore>,
+        exl3_loader: Option<&ParallelExl3Loader>,
+        external_slot_vas: Option<&HashMap<String, u64>>,
         mut pool: Option<&mut SharedGraphMemory>,
         scratch_base_offset_amd0: usize,
     ) -> Result<Self, String> {
         let t0 = Instant::now();
-        let gguf_loader = match gguf {
-            Some(g) => Some(ParallelGgufLoader::new(g, 16)?),
-            None => None,
-        };
         let mut manifest = Manifest::load(&bundle_dir.join("manifest.json"))?;
         if pool.as_deref().map(|p| p.gtt_2hop).unwrap_or(false) {
             if let Some(gs) = rewrite_manifest_gtt_2hop(&mut manifest) {
@@ -1154,6 +1253,7 @@ impl AotGraphRunner {
         let mut buffer_kinds = Vec::with_capacity(manifest.buffers.len());
         let mut buf_vas = Vec::with_capacity(manifest.buffers.len());
         let mut scratch_cursors: HashMap<usize, usize> = HashMap::new();
+        let mut pending_st_jobs: Vec<DenseExl3Job> = Vec::new();
 
         for b in &manifest.buffers {
             if let (Some(ext), Some(ref rs)) = (external_slot_vas, &b.runtime_slot) {
@@ -1188,6 +1288,22 @@ impl AotGraphRunner {
                 let fp = resolve_fb_path(&fb.path);
                 let fkey = (b.device.clone(), format!("file:{}", fp.display()), fb.offset, fb.nbytes, b.host, b.size_bytes);
                 if let Some(existing) = p.gguf_and_file.get(&fkey) {
+                    buf_vas.push(existing.va);
+                    buffers.push(None);
+                    buffer_kinds.push(if b.host { AllocKind::HostUncachedGtt } else { AllocKind::VramRebar });
+                    continue;
+                }
+            }
+            if let (Some(p), Some(ref sb)) = (pool.as_deref(), &b.safetensors_binding) {
+                let skey = (
+                    b.device.clone(),
+                    format!("st:{}:{}", sb.tensors.join("+"), sb.transform),
+                    sb.byte_offset,
+                    sb.nbytes,
+                    b.host,
+                    b.size_bytes,
+                );
+                if let Some(existing) = p.gguf_and_file.get(&skey) {
                     buf_vas.push(existing.va);
                     buffers.push(None);
                     buffer_kinds.push(if b.host { AllocKind::HostUncachedGtt } else { AllocKind::VramRebar });
@@ -1269,6 +1385,7 @@ impl AotGraphRunner {
                 || b.init_file.is_some()
                 || b.gguf_binding.is_some()
                 || b.file_binding.is_some()
+                || b.safetensors_binding.is_some()
                 || manifest.output_buf_ids.contains(&b.id);
             let mut kind = if is_host && b.uncached {
                 AllocKind::HostUncachedGtt
@@ -1332,6 +1449,25 @@ impl AotGraphRunner {
                 unsafe {
                     let _ = posix_fadvise(file.as_raw_fd(), fb.offset as i64, n as i64, 4);
                 }
+            } else if let Some(ref sb) = b.safetensors_binding {
+                if exl3_store.is_none() || exl3_loader.is_none() {
+                    return Err(format!(
+                        "buffer {} ({:?}) requires EXL3 safetensors model directory",
+                        b.id, sb.tensors
+                    ));
+                }
+                let dst_ptr = kbuf
+                    .cpu_ptr
+                    .ok_or_else(|| format!("safetensors_binding buffer {} not CPU-mapped", b.id))?;
+                pending_st_jobs.push(DenseExl3Job {
+                    tensors: sb.tensors.clone(),
+                    byte_offset: sb.byte_offset,
+                    nbytes: sb.nbytes,
+                    transform: sb.transform.clone(),
+                    dst_ptr,
+                    dst_size: kbuf.size,
+                    is_vram_rebar: kind == AllocKind::VramRebar,
+                });
             } else if let Some(ref rel) = b.init_file {
                 if let Some((ref raw, _)) = init_raw_cache {
                     kbuf.write_bytes(0, raw)?;
@@ -1354,6 +1490,18 @@ impl AotGraphRunner {
                 p.gguf_and_file.insert(fkey, kbuf);
                 buf_vas.push(va);
                 buffers.push(None);
+            } else if let (Some(p), Some(ref sb)) = (pool.as_deref_mut(), &b.safetensors_binding) {
+                let skey = (
+                    b.device.clone(),
+                    format!("st:{}:{}", sb.tensors.join("+"), sb.transform),
+                    sb.byte_offset,
+                    sb.nbytes,
+                    b.host,
+                    b.size_bytes,
+                );
+                p.gguf_and_file.insert(skey, kbuf);
+                buf_vas.push(va);
+                buffers.push(None);
             } else if let (Some(p), Some((_, ikey))) = (pool.as_deref_mut(), init_raw_cache) {
                 p.init_const.insert(ikey, kbuf);
                 buf_vas.push(va);
@@ -1363,6 +1511,15 @@ impl AotGraphRunner {
                 buffers.push(Some(kbuf));
             }
             buffer_kinds.push(kind);
+        }
+
+        // 1c. Execute all queued `safetensors_binding` dense loads in ONE LBA-sorted 16-worker pass!
+        if !pending_st_jobs.is_empty() {
+            let store = exl3_store.ok_or_else(|| "missing SafetensorsStore for dense load".to_string())?;
+            let ldr = exl3_loader.ok_or_else(|| "missing ParallelExl3Loader for dense load".to_string())?;
+            unsafe {
+                ldr.load_dense_jobs(store, &pending_st_jobs)?;
+            }
         }
 
         // 2. Load & relocate deduplicated .hsaco ELF binaries into executable GPU memory
@@ -2092,8 +2249,9 @@ impl AotGraphRunner {
         let read_ts = |slot: usize| -> u64 { ts_buf.read_u64_volatile(slot * 8) };
         let ticks_to_ms = |dt: u64| -> f64 { (dt as f64) / 100_000.0 };
 
+        let prof_tag = if self.manifest.name.contains("prefill") { "--profile-prefill" } else if self.manifest.name.contains("verify") { "--profile-verify" } else { "--profile-draft" };
         eprintln!("
-==================== [qwen4-rs --profile-verify] Hardware GPU Waterfall ====================");
+==================== [qwen4-rs {}] Hardware GPU Waterfall ====================", prof_tag);
         eprintln!(
             "  Graph: '{}' | vclock elided: -{}w / -{}s / -{}mb | host_wall={:.3} ms{}",
             self.manifest.name,

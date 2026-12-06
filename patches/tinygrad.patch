@@ -1,8 +1,39 @@
 diff --git a/slopkernels/__init__.py b/slopkernels/__init__.py
-index 9697bac..f9889f0 100644
+index 9697bac..1152921 100644
 --- a/slopkernels/__init__.py
 +++ b/slopkernels/__init__.py
-@@ -314,6 +314,33 @@ def _b_hc() -> UOp:
+@@ -179,22 +179,24 @@ def _b_gemm(kg:int, ln:int) -> UOp:
+     c_lg = (tok >= 128) & (tok % 128).eq(0) & (outf % 64).eq(0) & (inf % 128).eq(0) & (((tok // 128) * (outf // 64)) >= 192)
+     c_md = (tok >= 64) & (tok % 64).eq(0) & (outf % 32).eq(0) & ((inf % 256).eq(0) | ((inf % 64).eq(0) & (tok >= 256))) & (
+       ((tok // 64) * (outf // 32)) >= 96)
+-    c_wn2 = c_lg & (tok >= 1024) & (outf % 128).eq(0) & (inf % 128).eq(0)
++    c_wn2 = c_lg & (tok >= 1024) & (outf % 128).eq(0) & (inf >= 2048) & (inf % 128).eq(0)
++    c_n16_hi = (c_lg.logical_not() & c_md.logical_not() & (tok >= 128) & (tok % 32).eq(0)
++                & (outf >= 144) & (outf % 16).eq(0) & (inf >= 2048) & (inf % 64).eq(0))
+     use_w4 = (tok % 16).eq(0) & (inf >= 256) & (inf % 256).eq(0) & ((tok <= 32) | ((tok * outf) <= 128 * 1024))
+     use_w8 = use_w4 & tok.eq(16) & (inf >= 2048)
+     use_w2 = c_lg.logical_not() & (tok >= 128) & (tok % 64).eq(0) & (outf % 64).eq(0) & (inf >= 8192) & (inf % 128).eq(0) & (outf > 4096)
+     use_wk = use_w4 | use_w2
+     wm = use_wk.where(1, c_lg.where(4, c_md.where(2, 1)))
+-    wn = use_wk.where(use_w4.where(1, 2), c_wn2.where(2, 1))
+-    tm = use_wk.where(use_w4.where(tok.eq(16).where(1, 2), 4), c_lg.where(2, c_md.where(2, (tok % 32).eq(0).where(2, 1))))
+-    tn = use_wk.where(use_w4.where(1, 2), c_lg.where(4, c_md.where(2, 1)))
++    wn = use_wk.where(use_w4.where(1, 2), c_wn2.where(2, c_n16_hi.where(4, 1)))
++    tm = use_wk.where(use_w4.where(tok.eq(16).where(1, 2), 4), c_lg.where(2, c_md.where(2, c_n16_hi.where(2, (tok % 32).eq(0).where(2, 1)))))
++    tn = use_wk.where(use_w4.where(1, 2), c_lg.where(4, c_md.where(2, c_n16_hi.where(2, 1))))
+     is_r3_fast = _gguf._qswitch(qt, [(q, UOp.const(q in _gguf._R3_FAST_B_QUANTS, dtypes.bool)) for q in _gguf.QUANT_NAMES])
+     bk = use_wk.where(use_w4.where(256, 128), c_lg.where(
+       ((inf % 128).eq(0) & (tok >= 256) & is_r3_fast & qt.ne(_gguf.IQ1_S)).where(128, 64),
+       c_md.where((inf % 128).eq(0).where(128, 64), (inf % 64).eq(0).where(64, 32))))
+     wk = use_wk.where(use_w8.where(8, use_w4.where(4, 2)), 1)
+-    bm_r3 = wm * tm * 16
+-    return _gguf._rdna3_gemm_2d_kernel(p_out, p_raw, p_x, p_grid, m_blks=(tok + bm_r3 - 1) // bm_r3, n_blks=outf // (wn * tn * 16),
++    bm_r3, bn_r3 = wm * tm * 16, wn * tn * 16
++    return _gguf._rdna3_gemm_2d_kernel(p_out, p_raw, p_x, p_grid, m_blks=(tok + bm_r3 - 1) // bm_r3, n_blks=(outf + bn_r3 - 1) // bn_r3,
+                                        wm=wm, wn=wn, tm=tm, tn=tn, bk=bk, out_features=outf, in_features=inf, ggml_type=qt, wk=wk)
+   if kg != 2:
+     return _gguf._quant_linear_f16_wmma_kernel(p_out, p_raw, p_x, p_grid, m_blks=mb, m_tiles=mt, out_features=outf, in_features=inf,
+@@ -314,6 +316,35 @@ def _b_hc() -> UOp:
    waves = (tok <= 32).where((feats >= 1024).where(8, 4), (tok <= 128).where(2, 1))
    return _amd._hc_coeffs_kernel(*args, 4, iters, eps, neps, waves=waves, ku=4, stream=True, dpp=dpp)
  
@@ -15,28 +46,30 @@ index 9697bac..f9889f0 100644
 +  c_lg = (tok >= 128) & (tok % 128).eq(0) & (outf % 64).eq(0) & (inf % 128).eq(0) & (((tok // 128) * (outf // 64)) >= 192)
 +  c_md = (tok >= 64) & (tok % 64).eq(0) & (outf % 32).eq(0) & ((inf % 256).eq(0) | ((inf % 64).eq(0) & (tok >= 256))) & (
 +    ((tok // 64) * (outf // 32)) >= 96)
-+  c_wn2 = c_lg & (tok >= 1024) & (outf % 128).eq(0) & (inf % 128).eq(0)
++  c_wn2 = c_lg & (tok >= 1024) & (outf % 128).eq(0) & (inf >= 2048) & (inf % 128).eq(0)
++  c_n16_hi = (c_lg.logical_not() & c_md.logical_not() & (tok >= 128) & (tok % 32).eq(0)
++              & (outf >= 144) & (outf % 16).eq(0) & (inf >= 2048) & (inf % 64).eq(0))
 +  use_w4 = (tok % 16).eq(0) & (inf >= 256) & (inf % 256).eq(0) & ((tok <= 32) | ((tok * outf) <= 128 * 1024))
 +  use_w8 = use_w4 & tok.eq(16) & (inf >= 2048)
 +  use_w2 = c_lg.logical_not() & (tok >= 128) & (tok % 64).eq(0) & (outf % 64).eq(0) & (inf >= 8192) & (inf % 128).eq(0) & (outf > 4096)
 +  use_wk = use_w4 | use_w2
 +  wm = use_wk.where(1, c_lg.where(4, c_md.where(2, 1)))
-+  wn = use_wk.where(use_w4.where(1, 2), c_wn2.where(2, 1))
-+  tm = use_wk.where(use_w4.where(tok.eq(16).where(1, 2), 4), c_lg.where(2, c_md.where(2, (tok % 32).eq(0).where(2, 1))))
-+  tn = use_wk.where(use_w4.where(1, 2), c_lg.where(4, c_md.where(2, 1)))
++  wn = use_wk.where(use_w4.where(1, 2), c_wn2.where(2, c_n16_hi.where(4, 1)))
++  tm = use_wk.where(use_w4.where(tok.eq(16).where(1, 2), 4), c_lg.where(2, c_md.where(2, c_n16_hi.where(2, (tok % 32).eq(0).where(2, 1)))))
++  tn = use_wk.where(use_w4.where(1, 2), c_lg.where(4, c_md.where(2, c_n16_hi.where(2, 1))))
 +  is_r3_fast = _gguf._qswitch(qt, [(q, UOp.const(q in _gguf._R3_FAST_B_QUANTS, dtypes.bool)) for q in _gguf.QUANT_NAMES])
 +  bk = use_wk.where(use_w4.where(256, 128), c_lg.where(
 +    ((inf % 128).eq(0) & (tok >= 256) & is_r3_fast & qt.ne(_gguf.IQ1_S)).where(128, 64),
 +    c_md.where((inf % 128).eq(0).where(128, 64), (inf % 64).eq(0).where(64, 32))))
 +  wk = use_wk.where(use_w8.where(8, use_w4.where(4, 2)), 1)
-+  bm_r3 = wm * tm * 16
-+  return _gguf._rdna3_gemm_2d_kernel(p_out, p_raw, p_x, p_grid, m_blks=(tok_real + bm_r3 - 1) // bm_r3, n_blks=outf // (wn * tn * 16),
++  bm_r3, bn_r3 = wm * tm * 16, wn * tn * 16
++  return _gguf._rdna3_gemm_2d_kernel(p_out, p_raw, p_x, p_grid, m_blks=(tok_real + bm_r3 - 1) // bm_r3, n_blks=(outf + bn_r3 - 1) // bn_r3,
 +                                     wm=wm, wn=wn, tm=tm, tn=tn, bk=bk, out_features=outf, in_features=inf, ggml_type=qt, wk=wk, dyn_m=True)
 +
  def _b_gd() -> UOp:
    tok, ba, hd, vt, kb, ak, arch = (_t("tokens"), _t("batch", 1, 64), _t("heads", 1, 256), _t("v_tiles", 1, 1024),
                                     _t("k_blks", 1, 8), _t("alpha_k", 1, 256), _t("arch", 9, 12))
-@@ -323,6 +350,15 @@ def _b_gd() -> UOp:
+@@ -323,6 +354,15 @@ def _b_gd() -> UOp:
            _p(6, (ba, hd, vt * 4, K), "f32"))
    return _amd._gated_delta_prefill_kernel(*args, k_blks=kb, alpha_k=ak, start_pos=sp, arch=arch)
  
@@ -52,7 +85,7 @@ index 9697bac..f9889f0 100644
  _BUILDERS: dict[str, Callable[[], UOp]] = {
    **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
    "amd_gemv_quant_f32": _b_qgemv,
-@@ -330,7 +366,9 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
+@@ -330,7 +370,9 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
    "amd_flash_decode": _b_flash_decode, "amd_flash_decode_rel": functools.partial(_b_flash_decode, True),
    "rdna4_flash_attn": functools.partial(_b_fa, True), "rdna3_flash_attn": functools.partial(_b_fa, False),
    "amd_hc_coeffs": _b_hc,
@@ -116,7 +149,7 @@ index e6401d5..7367bb4 100644
  
  # ******** fused mHC coefficients (fuses flat.square().sum(-1) directly) ********
 diff --git a/slopkernels/src/amd_gguf.py b/slopkernels/src/amd_gguf.py
-index 23f7cdb..1ef4afa 100644
+index 23f7cdb..163f51e 100644
 --- a/slopkernels/src/amd_gguf.py
 +++ b/slopkernels/src/amd_gguf.py
 @@ -1132,7 +1132,7 @@ def _r3_dequant_b_q(q:int, rq:UOp, reg:UOp, bi:UOp, gn:UOp, gbg:UOp, in_features
@@ -147,12 +180,30 @@ index 23f7cdb..1ef4afa 100644
    lane, wave = UOp.range(32, -1, AxisType.WARP), UOp.range(waves, 2, AxisType.LOCAL)
    tid, col, lg, wave_k, wave_mn = wave * 32 + lane, lane % 16, lane // 16, wave % wk, wave // wk
    wave_m, wave_n = wave_mn // wn, wave_mn % wn
-@@ -1268,8 +1272,9 @@ def _rdna3_gemm_2d_kernel(out:UOp, raw:UOp, x:UOp, *grids:UOp, m_blks:UOp, n_blk
-   on = (block_n * bn + (wave_n * tn + tn_o) * 16 + col).minimum(out_features - 1)
+@@ -1253,8 +1257,9 @@ def _rdna3_gemm_2d_kernel(out:UOp, raw:UOp, x:UOp, *grids:UOp, m_blks:UOp, n_blk
+   tm_o1, tn_o1, e_o1 = UOp.range(tm, 190), UOp.range(tn, 191), UOp.range(8, 192, AxisType.UPCAST)
+   om1_raw = block_m * bm + (wave_m * tm + tm_o1) * 16 + e_o1 * 2 + lg
+   om1 = om1_raw.minimum(out.shape[0] - 1)
+-  on1 = (block_n * bn + (wave_n * tn + tn_o1) * 16 + col).minimum(out_features - 1)
+-  st_w1 = out[om1.valid(has_wk.logical_not() & (om1_raw < out.shape[0])), on1].store(
++  on1_raw = block_n * bn + (wave_n * tn + tn_o1) * 16 + col
++  on1 = on1_raw.minimum(out_features - 1)
++  st_w1 = out[om1.valid(has_wk.logical_not() & (om1_raw < out.shape[0]) & (on1_raw < out_features)), on1].store(
+     acc.after(done, r_w1)[tm_o1, tn_o1, e_o1].load().cast(out.dtype)).end(e_o1, tn_o1, tm_o1, r_w1)
+   r_wk = UOp.range(has_wk.cast(dtypes.weakint), 194)
+   red_lds = B_lds_raw.after(done, r_wk).bitcast(dtypes.float32)
+@@ -1265,11 +1270,13 @@ def _rdna3_gemm_2d_kernel(out:UOp, raw:UOp, x:UOp, *grids:UOp, m_blks:UOp, n_blk
+   tm_o, tn_o, e_o, k_w = UOp.range(tm, 195), UOp.range(tn, 196), UOp.range(8, 197, AxisType.UPCAST), UOp.range(wk, 185)
+   om_raw = block_m * bm + (wave_m * tm + tm_o) * 16 + e_o * 2 + lg
+   om = om_raw.minimum(out.shape[0] - 1)
+-  on = (block_n * bn + (wave_n * tn + tn_o) * 16 + col).minimum(out_features - 1)
++  on_raw = block_n * bn + (wave_n * tn + tn_o) * 16 + col
++  on = on_raw.minimum(out_features - 1)
    tot = red_r[red_idx(k_w, tm_o, tn_o, e_o)].load().reduce(k_w, arg=(Ops.ADD, 0))
-   st_wk = out[om.valid(has_wk & wave_k.eq(0) & (om_raw < out.shape[0])), on].store(tot.cast(out.dtype)).end(e_o, tn_o, tm_o, r_wk)
+-  st_wk = out[om.valid(has_wk & wave_k.eq(0) & (om_raw < out.shape[0])), on].store(tot.cast(out.dtype)).end(e_o, tn_o, tm_o, r_wk)
 -  kname = f"linear_{QUANT_NAMES[ggml_type]}_f16_wmma" if isinstance(ggml_type, int) else "linear_quant_f16_wmma"
 -  return UOp.group(st_w1, st_wk).end(wave, lane, gid).sink(arg=KernelInfo(name=kname, opts_to_apply=()))
++  st_wk = out[om.valid(has_wk & wave_k.eq(0) & (om_raw < out.shape[0]) & (on_raw < out_features)), on].store(tot.cast(out.dtype)).end(e_o, tn_o, tm_o, r_wk)
 +  kname = (f"linear_{QUANT_NAMES[ggml_type]}_f16_wmma" if isinstance(ggml_type, int) else "linear_quant_f16_wmma") + ("_dyn" if dyn_m else "")
 +  end_g = (block_n, block_m) if dyn_m else (gid,)
 +  return UOp.group(st_w1, st_wk).end(wave, lane, *end_g).sink(arg=KernelInfo(name=kname, opts_to_apply=()))
@@ -447,7 +498,7 @@ index eed96c0..00dd610 100644
  
    def _at_profile_finalize(self):
 diff --git a/tinygrad/llm/model.py b/tinygrad/llm/model.py
-index c591656..7612076 100644
+index c591656..624cc52 100644
 --- a/tinygrad/llm/model.py
 +++ b/tinygrad/llm/model.py
 @@ -1,10 +1,10 @@
@@ -649,7 +700,15 @@ index c591656..7612076 100644
  
  def pairwise_topk(x: Tensor, k: int) -> tuple[Tensor, Tensor]:
    n = x.shape[-1]
-@@ -625,9 +737,16 @@ class FFNBlock:
+@@ -330,6 +442,7 @@ class SSMConfig:
+   gate_lower_bound: float|None = None  # kda: bounded decay gate
+   full_rank: tuple[bool, bool] = (False, False)  # kda: the output (g) and decay (f) gates are full rank or low rank
+   silu_gate: bool = False
++  gdn_repeat_interleave: bool = False
+ 
+ @dataclass(frozen=True)
+ class HCConfig:  # manifold-constrained hyper-connections: count residual streams, mixed by a doubly stochastic matrix
+@@ -625,9 +738,16 @@ class FFNBlock:
        if gating == ExpertGating.SOFTMAX_WEIGHT: probs = probs.softmax(-1)
        if normalize_topk: probs = probs / probs.sum(axis=-1, keepdim=True)
        probs = probs * self.config.routed_scaling_factor
@@ -669,7 +728,7 @@ index c591656..7612076 100644
        if out.ndim == x.ndim + 1: out = out.sum(0)
        if self.config.expert_latent_dim: out = self.ffn_routed_up(self.ffn_routed_norm(out))
        if hasattr(self, 'ffn_gate_shexp'):
-@@ -668,6 +787,25 @@ class FFNBlock:
+@@ -668,6 +788,25 @@ class FFNBlock:
      if (hc:=self.config.hc) is not None and hc.pre_delayed: pre = rest.pop()
      return out, rest[0] if rest else None, pre
  
@@ -695,7 +754,7 @@ index c591656..7612076 100644
  class TransformerBlock(FFNBlock):
    def __init__(self, config:TransformerConfig):
      super().__init__(config)
-@@ -684,69 +822,203 @@ class TransformerBlock(FFNBlock):
+@@ -684,69 +823,203 @@ class TransformerBlock(FFNBlock):
      if config.attn_sinks: self.attn_sinks = {"weight": Tensor.zeros(config.n_heads)}
      self.indexer = Indexer(config) if config.indexer else None
  
@@ -940,7 +999,7 @@ index c591656..7612076 100644
  
  class RelAttentionBlock(TransformerBlock):
    def __init__(self, config:TransformerConfig):
-@@ -861,39 +1133,200 @@ class Indexer:
+@@ -861,39 +1134,206 @@ class Indexer:
        self.compressor_gate, self.compressor_ape = Linear(config.dim, idx.head_dim, bias=False), {"weight": Tensor.zeros(idx.kpool, idx.head_dim)}
  
    def _init_state(self, x:Tensor):
@@ -1031,10 +1090,16 @@ index c591656..7612076 100644
 +    kv_dev = self.cache_kg.device
 +    cross_dev = isinstance(x.device, str) and isinstance(kv_dev, str) and Device.canonicalize(kv_dev) != Device.canonicalize(x.device)
 +    # Compute tiny projections (k_raw ~768B + iq ~3KB) on x.device, then run cache update + scoring + topk on kv_dev!
-+    k_raw = self.attn_k(x)
 +    q_in = q[:, -1:] if last_only else q
 +    T_q = q_in.shape[1]
-+    iq_raw = self.attn_q_b(q_in)
++    if hasattr(self, "indexer_qk") and q is x:
++      qk_raw = self.indexer_qk(x)
++      q_dim = idx.n_heads * idx.head_dim
++      iq_raw = (qk_raw[:, -1:, :q_dim] if last_only else qk_raw[..., :q_dim]).contiguous()
++      k_raw = qk_raw[..., q_dim:].contiguous()
++    else:
++      k_raw = self.attn_k(x)
++      iq_raw = self.attn_q_b(q_in)
 +    _fused_idx = False
 +    if (
 +      B == 1 and not cross_dev and len(start_pos) == 1 and hasattr(self, "cache_kp")
@@ -1159,7 +1224,20 @@ index c591656..7612076 100644
      k_pos = Tensor.arange(S)
      scores = ((Tensor.arange(scores.shape[-1]) + 1) * idx.kpool <= q_pos + 1).where(scores, -math.inf)
      if index_k is not None:
-@@ -1150,10 +1583,16 @@ class GatedDeltaNetBlock(FFNBlock):
+@@ -1136,7 +1576,11 @@ class GatedDeltaNetBlock(FFNBlock):
+     q, k, v = conv_outs if is_kda else conv_outs[0].split([self.q_dim, self.q_dim, self.conv_channels - 2*self.q_dim], dim=-1)
+     q, k = (z.reshape(B, T_pad, self.num_k_heads, self.head_k_dim) for z in (q, k))
+     # l2 norm x/sqrt(sum(x²)+1e-6) as in the FLA kernels, then the v heads share the k heads
+-    q, k = ((z.rmsnorm(eps=1e-6/self.head_k_dim) / self.head_k_dim**0.5).repeat(1, 1, self.num_v_heads//self.num_k_heads, 1) for z in (q, k))
++    _rep = self.num_v_heads // self.num_k_heads
++    if unwrap(self.config.ssm).gdn_repeat_interleave:
++      q, k = ((z.rmsnorm(eps=1e-6/self.head_k_dim) / self.head_k_dim**0.5).repeat_interleave(_rep, dim=2) for z in (q, k))
++    else:
++      q, k = ((z.rmsnorm(eps=1e-6/self.head_k_dim) / self.head_k_dim**0.5).repeat(1, 1, _rep, 1) for z in (q, k))
+     v = v.reshape(B, T_pad, self.num_v_heads, self.head_v_dim)
+     # layout the per-step operands to broadcast against the (B, H, V, K) state
+     q, k, v, beta = (z.transpose(1, 2).float() for z in (q, k, v, beta))
+@@ -1150,10 +1594,16 @@ class GatedDeltaNetBlock(FFNBlock):
          and self.head_k_dim % 32 == 0 and 32 <= self.head_k_dim <= 256 and self.head_v_dim % 4 == 0:
        alpha_k = self.head_k_dim if (alpha.ndim == 4 and int(alpha.shape[-1]) == self.head_k_dim) else 1
        alpha_in = alpha.contiguous().reshape(int(B), self.num_v_heads, T_pad, alpha_k)
@@ -1180,7 +1258,7 @@ index c591656..7612076 100644
      if core_out is not None:
        core = core_out.transpose(1, 2)
      else:
-@@ -1221,7 +1660,14 @@ class Transformer:
+@@ -1221,7 +1671,14 @@ class Transformer:
      self.rollout_jit = TinyJit(self.forward)
  
    def forward(self, tokens:Tensor, temperature:Tensor, *start_pos:int|UOp) -> Tensor:
@@ -1196,7 +1274,7 @@ index c591656..7612076 100644
      if hasattr(self, 'token_embd_norm'): x = self.token_embd_norm(x)
      if (hc:=self.config.hc) is not None: x = x.unsqueeze(2).expand(*x.shape[:2], hc.count, x.shape[-1]).contiguous()
      elif self.config.attn_res_block_size: x = x.unsqueeze(2)
-@@ -1258,11 +1704,453 @@ class Transformer:
+@@ -1258,11 +1715,463 @@ class Transformer:
      positions = tuple(UOp.variable(f"start_pos_{b}", 0, self.max_context-1).bind(p) if isinstance(p, int) else p for b, p in enumerate(start_pos))
      return (self.prefill_jit if resolve(tokens.shape[1] != 1) else self.rollout_jit)(tokens.contiguous(), temperature, *positions)
  
@@ -1353,21 +1431,25 @@ index c591656..7612076 100644
 +      if isinstance(_blk, GatedDeltaNetBlock):
 +        gbuf = gdn_map[_i]
 +        use_fused_gdn = bool(
-+          use_fused_micro and hasattr(_blk, "attn_qkv_gate")
++          use_fused_micro and (hasattr(_blk, "attn_qkv_gate") or hasattr(_blk, "attn_qkv"))
 +          and _blk.head_k_dim % 32 == 0 and _blk.head_v_dim % 32 == 0
 +        )
-+        if use_fused_gdn:
++        if hasattr(_blk, "attn_qkv_gate"):
 +          qkv_gate = _blk.attn_qkv_gate(h)
-+        elif hasattr(_blk, "attn_qkv_gate"):
-+          qkv_gate = _blk.attn_qkv_gate(h)
-+          out_gate = qkv_gate[:, :, _blk.conv_channels:].reshape(B, T, _blk.num_v_heads, _blk.head_v_dim)
++          gate_src_tree, gate_off_tree = qkv_gate, _blk.conv_channels
++          if not use_fused_gdn:
++            out_gate = qkv_gate[:, :, _blk.conv_channels:].reshape(B, T, _blk.num_v_heads, _blk.head_v_dim)
 +        else:
 +          qkv_gate = _blk.attn_qkv(h)
-+          out_gate = _blk.attn_gate(h).reshape(B, T, _blk.num_v_heads, _blk.head_v_dim)
++          gate_raw_tree = _blk.attn_gate(h)
++          gate_src_tree, gate_off_tree = gate_raw_tree, 0
++          if not use_fused_gdn:
++            out_gate = gate_raw_tree.reshape(B, T, _blk.num_v_heads, _blk.head_v_dim)
 +        q, k, v, cw_done = run_amd_gdn_conv_qkv_tree(
 +          qkv_gate, _blk.conv_state, gbuf.saved_conv_win, _blk.ssm_conv1d["weight"], pos, tree_meta_buf,
 +          _blk.num_k_heads, _blk.num_v_heads, _blk.head_k_dim,
 +          saved_k=gbuf.saved_k, saved_v=gbuf.saved_v,
++          repeat_interleave=bool(unwrap(_blk.config.ssm).gdn_repeat_interleave),
 +        )
 +        if hasattr(_blk, "ssm_beta_alpha") and int(os.environ.get("AMD_FUSED_GDN_BA", "1")) and T in (4, 6, 8):
 +          ba = _blk.ssm_beta_alpha(h)
@@ -1400,7 +1482,7 @@ index c591656..7612076 100644
 +        if use_fused_gdn:
 +          from hcq_lab.amd_fused_microkernels import run_amd_ssm_norm_gate
 +          z = run_amd_ssm_norm_gate(
-+            core_out, _blk.ssm_norm.weight, qkv_gate, _blk.conv_channels,
++            core_out, _blk.ssm_norm.weight, gate_src_tree, gate_off_tree,
 +            _blk.ssm_norm.eps, silu_gate=bool(unwrap(_blk.config.ssm).silu_gate),
 +          )
 +          return _blk.ssm_out(z.cast(h.dtype) if h.dtype != dtypes.float32 else z)
@@ -1423,8 +1505,14 @@ index c591656..7612076 100644
 +        from rdna3_qsa_indexer import run_rdna3_qsa_indexer
 +        idx_mod = _blk.indexer
 +        idx = idx_mod.idx
-+        iq_raw = idx_mod.attn_q_b(h)
-+        k_idx_raw = idx_mod.attn_k(h)
++        if hasattr(idx_mod, "indexer_qk"):
++          qk_idx = idx_mod.indexer_qk(h)
++          q_dim_idx = idx.n_heads * idx.head_dim
++          iq_raw = qk_idx[..., :q_dim_idx].contiguous()
++          k_idx_raw = qk_idx[..., q_dim_idx:].contiguous()
++        else:
++          iq_raw = idx_mod.attn_q_b(h)
++          k_idx_raw = idx_mod.attn_k(h)
 +        iq_kv, cache_kg_after = run_amd_qsa_idx_prep_tree(
 +          iq_raw, k_idx_raw, idx_mod.q_norm.weight, _blk.freqs_cis, idx_mod.cache_kg, pos, tree_meta_buf,
 +          H_idx=idx.n_heads, eps=idx.norm_eps, rope_interleave=idx.rope_interleave,
@@ -1653,7 +1741,7 @@ index c591656..7612076 100644
      arch = kv['general.architecture']
      # kimi-k31 is kimi-k3 plus dsa indexers
      if arch == 'kimi-k31': arch, kv = 'kimi-k3', {k.replace('kimi-k31.', 'kimi-k3.', 1): v for k, v in kv.items()}
-@@ -1287,11 +2175,17 @@ class Transformer:
+@@ -1287,11 +2196,17 @@ class Transformer:
        if kda: rules.update({w: 0 for w in ('ssm_conv1d_q.weight', 'ssm_conv1d_k.weight', 'ssm_f.weight',
          'ssm_conv1d_v.weight', 'ssm_dt.bias', 'ssm_a', 'ssm_beta.weight', 'ssm_f_b.weight', 'ssm_g.weight', 'ssm_g_b.weight', 'attn_gate.weight')})
        shard_map = {name: rules[k] for name in entries if (k:=re.sub(r"^blk\.\d+\.", "", name)) in rules}
@@ -1675,7 +1763,7 @@ index c591656..7612076 100644
  
      # all float state items should be float16, not float32
      state_dict = {k:v.cast('float16') if getenv("HALF", 1) and dtypes.is_float(v.dtype) and not k.endswith('.scale') else v
-@@ -1412,7 +2306,7 @@ class Transformer:
+@@ -1412,7 +2327,7 @@ class Transformer:
        indexer_shared=tuple(not full for full in kv[f'{arch}.attention.indexer.types']) if f'{arch}.attention.indexer.types' in kv else
          tuple(i > 2 and i % 4 != 2 for i in range(num_blocks)) if arch == 'glm-dsa' and kv[f'{arch}.context_length'] >= 1048576 else
          tuple(f'blk.{i}.indexer.attn_q_b.weight' not in state_dict for i in range(num_blocks)) if arch.startswith('deepseek4') else (),
@@ -1684,7 +1772,7 @@ index c591656..7612076 100644
                      tuple(kv[f'{arch}.ple.head_vocab_sizes']), kv.get(f'{arch}.ple.eos_token_id', kv.get(f'{arch}.engram.pad_token_id', 0)),
                      kv.get(f'{arch}.ple.conv_kernel', 0), tuple(kv.get(f'{arch}.engram.token_map', ())),
                      cut_at_pad=f'{arch}.ple.eos_token_id' in kv) if ple_entry else None,
-@@ -1433,13 +2327,28 @@ class Transformer:
+@@ -1433,13 +2348,28 @@ class Transformer:
      model = Transformer(config)
      for p in (nn.state.get_parameters(model) if shard > 1 else []): p.to_(devices)
      scales = {k.removesuffix('.scale'): state_dict.pop(k) for k in list(state_dict) if k.endswith('.scale')}
@@ -1714,7 +1802,7 @@ index c591656..7612076 100644
      return model, kv
  
    @staticmethod
-@@ -1533,7 +2442,8 @@ class Transformer:
+@@ -1533,7 +2463,8 @@ class Transformer:
      return min(block._reusable_prefix_len(prefix_len, len(self._cached_tokens)) for block in self.blk)
  
    def generate(self, tokens:list[int], chunk_size:int=32, temperature:float=0.0):

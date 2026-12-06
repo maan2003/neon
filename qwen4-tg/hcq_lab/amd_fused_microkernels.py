@@ -428,7 +428,7 @@ def run_amd_moe_router_topk8(
 @functools.cache
 def make_amd_gdn_conv_qkv_kernel(
   B: int, T: int, K_conv: int, num_k_heads: int, num_v_heads: int, head_dim: int,
-  qkv_stride: int, w_is_f16: bool = False, save_win: bool = True,
+  qkv_stride: int, w_is_f16: bool = False, save_win: bool = True, repeat_interleave: bool = False,
 ) -> UOp:
   assert B == 1 and head_dim % 32 == 0 and num_v_heads % num_k_heads == 0
   hist = K_conv - 1
@@ -516,12 +516,15 @@ def make_amd_gdn_conv_qkv_kernel(
     qv = yv * inv_l2[t] * q_scale
     kv = yv * inv_l2[t]
     for r in range(rep):
-      out_ops.append(q_out.flatten().index((((hq + r * num_k_heads) * T + t) * head_dim + d2).valid(is_q)).store(qv))
-      out_ops.append(k_out.flatten().index((((hk + r * num_k_heads) * T + t) * head_dim + d2).valid(is_k)).store(kv))
+      qh_dst = (hq * rep + r) if repeat_interleave else (hq + r * num_k_heads)
+      kh_dst = (hk * rep + r) if repeat_interleave else (hk + r * num_k_heads)
+      out_ops.append(q_out.flatten().index(((qh_dst * T + t) * head_dim + d2).valid(is_q)).store(qv))
+      out_ops.append(k_out.flatten().index(((kh_dst * T + t) * head_dim + d2).valid(is_k)).store(kv))
     out_ops.append(v_out.flatten().index(((hv * T + t) * head_dim + d2).valid(is_v)).store(yv))
   p2 = UOp.group(*out_ops).end(k2)
   tag = "f16" if w_is_f16 else "f32"
-  return UOp.group(p1, p2).sink(arg=KernelInfo(f"amd_gdn_conv_qkv_T{T}_H{num_v_heads}_{tag}", opts_to_apply=()))
+  ri_tag = "_ri" if repeat_interleave else ""
+  return UOp.group(p1, p2).sink(arg=KernelInfo(f"amd_gdn_conv_qkv_T{T}_H{num_v_heads}_{tag}{ri_tag}", opts_to_apply=()))
 
 
 def run_amd_gdn_conv_qkv(
@@ -535,13 +538,14 @@ def run_amd_gdn_conv_qkv(
   head_dim: int,
   saved_k: Tensor | None = None,
   saved_v: Tensor | None = None,
+  repeat_interleave: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor, UOp, UOp | None]:
   B, T, stride = (int(s) for s in qkv_gate.shape)
   K_conv = int(w_conv.shape[-1])
   qg_f = _ensure_contig_f32(qkv_gate)
   wf, w_is_f16 = _ensure_contig_w(w_conv.flatten(1))
   save_win = saved_conv_win is not None
-  kern = make_amd_gdn_conv_qkv_kernel(B, T, K_conv, num_k_heads, num_v_heads, head_dim, stride, w_is_f16=w_is_f16, save_win=save_win)
+  kern = make_amd_gdn_conv_qkv_kernel(B, T, K_conv, num_k_heads, num_v_heads, head_dim, stride, w_is_f16=w_is_f16, save_win=save_win, repeat_interleave=repeat_interleave)
   dev = qg_f.device
   q_buf = UOp.alloc((B, num_v_heads, T, head_dim), dtypes.float32, device=dev)
   k_buf = saved_k.uop if (saved_k is not None and tuple(int(s) for s in saved_k.shape) == (B, num_v_heads, T, head_dim)) else UOp.alloc((B, num_v_heads, T, head_dim), dtypes.float32, device=dev)
@@ -2203,6 +2207,295 @@ def run_amd_moe_prefill_router_topk8(
     Tensor(res[2]).reshape(B, Tm, k),
     log_done,
   )
+
+
+
+
+@functools.cache
+def make_amd_vec_dot_f16_dyn_kernel(max_bt: int, dim: int, *, x_f16: bool = True, w_f16: bool = False) -> UOp:
+  """Tiny Wave32 FP32 row dot product `dot_out[t] = sum_d(x[t, d] * w[d])` (16B LDS, ~3 us/call from IC)."""
+  lsize = 128 if dim >= 512 else 32
+  n_waves = lsize // 32
+  assert dim % lsize == 0
+  epl = dim // lsize
+  x_dt = dtypes.float16 if x_f16 else dtypes.float32
+  w_dt = dtypes.float16 if w_f16 else dtypes.float32
+  dot_out = UOp.param(0, dtypes.float32, (max_bt,))
+  x_p = UOp.param(1, x_dt, (max_bt, dim))
+  w_p = UOp.param(2, w_dt, (dim,))
+  t_real = UOp.param(3, dtypes.int32, (), addrspace=AddrSpace.ALU)
+  bt = UOp.special(t_real, "gidx0")
+  tid = UOp.special(lsize, "lidx0")
+  dacc = UOp.alloc((1,), dtypes.float32, addrspace=AddrSpace.REG)
+  init_d = dacc[0].store(UOp.const(0.0, dtypes.float32))
+  k = UOp.range(epl, 0, AxisType.LOOP)
+  d = tid + k * lsize
+  xv = x_p[bt, d].load()
+  if x_f16: xv = xv.cast(dtypes.float32)
+  wv = w_p[d].load()
+  if w_f16: wv = wv.cast(dtypes.float32)
+  p1 = dacc.after(init_d)[0].store(dacc.after(init_d)[0].load() + xv * wv).end(k)
+  wsum = _wave32_sum(dacc.after(p1)[0].load())
+  if n_waves > 1:
+    smem = UOp.alloc((n_waves,), dtypes.float32, addrspace=AddrSpace.LOCAL)
+    st_s = smem[tid // 32].store(wsum).barrier()
+    tot = smem.after(st_s)[0].load()
+    for wi in range(1, n_waves):
+      tot = tot + smem.after(st_s)[wi].load()
+  else:
+    tot = wsum
+  st_o = dot_out[bt.valid(tid.eq(0))].store(tot)
+  tag = f"{'h' if x_f16 else 'f'}{'h' if w_f16 else 'f'}"
+  return UOp.group(p1, st_o).sink(arg=KernelInfo(f"amd_vec_dot_dyn_{max_bt}x{dim}_{tag}", opts_to_apply=()))
+
+
+@functools.cache
+def _gen_rdna3_q80_hcmix_wmma_dyn(
+  max_bt: int, C: int, dim: int, in_f: int,
+  *, xn_f16: bool = True, out_f16: bool = True, has_sym_t: bool = True,
+) -> tuple[str, tuple[int, int, int], tuple[int, int, int], str]:
+  """Fused RDNA3 Wave32 Q8_0 hc_up (C*dim x in_f) WMMA + hc_mix (sigmoid * xn + mean_c).
+
+  Eliminates the entire 32 MiB FP32 intermediate `up` tensor at T=1024 (-32 MiB scratch VRAM,
+  -5.12 GB GDDR6 write+read across 80 calls, zero 32 MB Infinity Cache eviction!).
+  Geometry: bm=64 (4 waves x 16 tok), bd=16, C=4 -> 8 KB LDS (8-half XOR swizzle, 0% bank conflicts),
+  1 Q8_0 block/thread per bk=64 tile, ping-pong prefetch (vm0=0 in K-loop).
+  """
+  assert C == 4 and dim % 16 == 0 and in_f % 64 == 0 and in_f >= 64
+  k_tiles = in_f // 64
+  row_bytes = (in_f // 32) * 34
+  inv_c_lit = f"{1.0 / float(C):.9e}f"
+  xn_ty = "half" if xn_f16 else "float"
+  out_ty = "half" if out_f16 else "float"
+  t_param = ",\n    int t_real" if has_sym_t else ""
+  t_lim = "t_real" if has_sym_t else str(max_bt)
+  tag = f"{'h' if xn_f16 else 'f'}{'h' if out_f16 else 'f'}_{'sym' if has_sym_t else 'stat'}"
+  kname = f"rdna3_q80_hcmix_wmma_dyn_{max_bt}x{C}x{dim}_k{in_f}_{tag}"
+
+  if k_tiles % 2 == 0 and k_tiles >= 4:
+    steps_str = f"""  #pragma nounroll
+  for (int kt = 0; kt < {k_tiles}; kt += 2) {{
+    HCMIX_KSTEP(kt, d0, qlo0, qhi0, d1, qlo1, qhi1, 1);
+    HCMIX_KSTEP(kt + 1, d1, qlo1, qhi1, d0, qlo0, qhi0, (kt + 2 < {k_tiles}));
+  }}"""
+  else:
+    steps = []
+    for kt in range(k_tiles):
+      cur = kt & 1
+      nxt = cur ^ 1
+      do_pref = 1 if (kt + 1 < k_tiles) else 0
+      steps.append(f"  HCMIX_KSTEP({kt}, d{cur}, qlo{cur}, qhi{cur}, d{nxt}, qlo{nxt}, qhi{nxt}, {do_pref});")
+    steps_str = "\n".join(steps)
+
+  src_cpp = f"""
+typedef long unsigned int size_t;
+#define half _Float16
+typedef half half2 __attribute__((ext_vector_type(2)));
+typedef half half8 __attribute__((ext_vector_type(8)));
+typedef half half16 __attribute__((ext_vector_type(16)));
+typedef float float8 __attribute__((ext_vector_type(8)));
+typedef unsigned int u32x4_a2 __attribute__((ext_vector_type(4), aligned(2)));
+typedef unsigned short u16_a2 __attribute__((aligned(2)));
+
+extern "C" __attribute__((device, const)) size_t __ockl_get_local_id(unsigned int);
+extern "C" __attribute__((device, const)) size_t __ockl_get_group_id(unsigned int);
+
+static __attribute__((device, always_inline)) inline half8 hcmix_deq8(
+    unsigned int w0, unsigned int w1, half2 d_h2) {{
+  const half2 bias = (half2){{(half)(-1152.0f), (half)(-1152.0f)}};
+  unsigned int x0 = w0 ^ 0x80808080u;
+  unsigned int x1 = w1 ^ 0x80808080u;
+  unsigned int p0 = __builtin_amdgcn_perm(0x64006400u, x0, 0x05010500u);
+  unsigned int p1 = __builtin_amdgcn_perm(0x64006400u, x0, 0x05030502u);
+  unsigned int p2 = __builtin_amdgcn_perm(0x64006400u, x1, 0x05010500u);
+  unsigned int p3 = __builtin_amdgcn_perm(0x64006400u, x1, 0x05030502u);
+  half2 h0 = (__builtin_bit_cast(half2, p0) + bias) * d_h2;
+  half2 h1 = (__builtin_bit_cast(half2, p1) + bias) * d_h2;
+  half2 h2 = (__builtin_bit_cast(half2, p2) + bias) * d_h2;
+  half2 h3 = (__builtin_bit_cast(half2, p3) + bias) * d_h2;
+  return (half8){{h0[0], h0[1], h1[0], h1[1], h2[0], h2[1], h3[0], h3[1]}};
+}}
+
+static __attribute__((device, always_inline)) inline float hcmix_sigmoid(float x) {{
+  float e;
+  __asm__("v_exp_f32 %0, %1" : "=v"(e) : "v"(-x * 1.4426950408889634f));
+  return __builtin_amdgcn_rcpf(1.0f + e);
+}}
+
+#define HCMIX_LOAD_BLK(KT_IDX, D_OUT, QLO_OUT, QHI_OUT) do {{ \
+  const unsigned char* _bp = w_row_base + (size_t)((KT_IDX) * 2 + kg_ld) * 34u; \
+  D_OUT = *(const u16_a2*)_bp; \
+  QLO_OUT = *(const u32x4_a2*)(_bp + 2u); \
+  QHI_OUT = *(const u32x4_a2*)(_bp + 18u); \
+}} while (0)
+
+#define HCMIX_KSTEP(KT, DC, QLOC, QHIC, DN, QLON, QHIN, DO_PREF) do {{ \
+  half _dh = __builtin_bit_cast(half, (unsigned short)(DC)); \
+  half2 _dh2 = (half2){{_dh, _dh}}; \
+  *(half8*)&B_lds[r_ld][((kg_ld * 4 + 0) ^ r_swz) * 8] = hcmix_deq8((QLOC)[0], (QLOC)[1], _dh2); \
+  *(half8*)&B_lds[r_ld][((kg_ld * 4 + 1) ^ r_swz) * 8] = hcmix_deq8((QLOC)[2], (QLOC)[3], _dh2); \
+  *(half8*)&B_lds[r_ld][((kg_ld * 4 + 2) ^ r_swz) * 8] = hcmix_deq8((QHIC)[0], (QHIC)[1], _dh2); \
+  *(half8*)&B_lds[r_ld][((kg_ld * 4 + 3) ^ r_swz) * 8] = hcmix_deq8((QHIC)[2], (QHIC)[3], _dh2); \
+  __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory"); \
+  __builtin_amdgcn_s_barrier(); \
+  if (DO_PREF) {{ \
+    HCMIX_LOAD_BLK((KT) + 1, DN, QLON, QHIN); \
+  }} \
+  _Pragma("nounroll") \
+  for (int _kk = 0; _kk < 4; ++_kk) {{ \
+    const half* _ap = ds_row_base + (size_t)((KT) * 64 + _kk * 16); \
+    half8 _a0 = *(const half8*)(_ap); \
+    half8 _a1 = *(const half8*)(_ap + 8); \
+    half16 _af = (half16){{ \
+      _a0[0], _a0[1], _a0[2], _a0[3], _a0[4], _a0[5], _a0[6], _a0[7], \
+      _a1[0], _a1[1], _a1[2], _a1[3], _a1[4], _a1[5], _a1[6], _a1[7] \
+    }}; \
+    _Pragma("unroll") \
+    for (int _c = 0; _c < 4; ++_c) {{ \
+      int _br = _c * 16 + col; \
+      int _bswz = _br & 7; \
+      half8 _b0 = *(const half8*)&B_lds[_br][((_kk * 2) ^ _bswz) * 8]; \
+      half8 _b1 = *(const half8*)&B_lds[_br][((_kk * 2 + 1) ^ _bswz) * 8]; \
+      half16 _bf = (half16){{ \
+        _b0[0], _b0[1], _b0[2], _b0[3], _b0[4], _b0[5], _b0[6], _b0[7], \
+        _b1[0], _b1[1], _b1[2], _b1[3], _b1[4], _b1[5], _b1[6], _b1[7] \
+      }}; \
+      acc[_c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_af, _bf, acc[_c]); \
+    }} \
+  }} \
+  if (DO_PREF) {{ \
+    __builtin_amdgcn_s_barrier(); \
+  }} \
+}} while (0)
+
+extern "C" __attribute__((global)) void __attribute__((amdgpu_flat_work_group_size(128, 128), amdgpu_waves_per_eu(10, 16))) {kname}(
+    {out_ty}* __restrict__ out,
+    const unsigned char* __restrict__ w_q8,
+    const half* __restrict__ ds,
+    const {xn_ty}* __restrict__ xn{t_param}) {{
+  const int bm_base = (int)__ockl_get_group_id(0) * 64;
+  const int bd_base = (int)__ockl_get_group_id(1) * 16;
+  const int t_lim = {t_lim};
+  if (bm_base >= t_lim) return;
+
+  const int tid = (int)__ockl_get_local_id(0);
+  const int wave_m = tid >> 5;
+  const int lane = tid & 31;
+  const int col = lane & 15;
+  const int lg = lane >> 4;
+
+  __attribute__((shared)) half B_lds[64][64];
+
+  const int r_ld = tid >> 1;
+  const int kg_ld = tid & 1;
+  const int r_swz = r_ld & 7;
+  const int c_ld = r_ld >> 4;
+  const int d_ld = r_ld & 15;
+  const int gn = c_ld * {dim} + bd_base + d_ld;
+  const unsigned char* w_row_base = w_q8 + (size_t)gn * {row_bytes}u;
+
+  int tm_row = bm_base + wave_m * 16 + col;
+  if (tm_row >= t_lim) tm_row = t_lim - 1;
+  const half* ds_row_base = ds + (size_t)tm_row * {in_f}u;
+
+  float8 acc[4];
+  #pragma unroll
+  for (int c = 0; c < 4; ++c) {{
+    acc[c] = (float8){{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
+  }}
+
+  unsigned short d0 = 0, d1 = 0;
+  u32x4_a2 qlo0 = {{0, 0, 0, 0}}, qhi0 = {{0, 0, 0, 0}};
+  u32x4_a2 qlo1 = {{0, 0, 0, 0}}, qhi1 = {{0, 0, 0, 0}};
+
+  HCMIX_LOAD_BLK(0, d0, qlo0, qhi0);
+{steps_str}
+
+  const int d_out = bd_base + col;
+  #pragma unroll 2
+  for (int i = 0; i < 8; ++i) {{
+    const int t = bm_base + wave_m * 16 + i * 2 + lg;
+    if (t < t_lim) {{
+      float m_acc = 0.0f;
+      #pragma unroll
+      for (int c = 0; c < 4; ++c) {{
+        float xv = (float)xn[((size_t)t * 4u + (size_t)c) * {dim}u + (size_t)d_out];
+        m_acc += hcmix_sigmoid(acc[c][i]) * xv;
+      }}
+      out[(size_t)t * {dim}u + (size_t)d_out] = ({out_ty})(m_acc * {inv_c_lit});
+    }}
+  }}
+}}
+"""
+  gsize = ((max_bt + 63) // 64, dim // 16, 1)
+  lsize = (128, 1, 1)
+  return src_cpp, gsize, lsize, kname
+
+
+def run_amd_q80_hcmix_wmma_dyn(
+  ds: Tensor,
+  w_q8_packed: Tensor,
+  xn: Tensor,
+  count: int,
+  dim: int,
+  low_rank: int,
+  *,
+  out_f16: bool = True,
+  save_mixed: bool = False,
+  mixed_dtype: Any = dtypes.float16,
+  dot_w: Tensor | None = None,
+) -> tuple[Tensor, Tensor | None, Tensor | None]:
+  """Fused Q8_0 `hc_up` WMMA + `hc_mix` (+ optional exact `dot_w`), ZERO 32 MiB `up` tensor!"""
+  from dataclasses import replace as _dc_replace
+  from tinygrad.uop.ops import ProgramInfo
+
+  B, T_max, T_real = _sym_t_info(ds)
+  assert B == 1 and count == 4 and dim % 16 == 0 and low_rank % 64 == 0
+  ds_u, _, ds_f16 = _prep_sym_buf(ds, T_max, low_rank, allow_f16=True)
+  if not ds_f16:
+    ds_u = Tensor(ds_u).half().contiguous().uop
+  xn_u, _, xn_f16 = _prep_sym_buf(xn, T_max, count * dim, allow_f16=True)
+  w_u = w_q8_packed.uop if w_q8_packed.uop.is_realized else w_q8_packed.contiguous().uop
+
+  is_sym = isinstance(T_real, UOp)
+  src_cpp, gsize, lsize, kname = _gen_rdna3_q80_hcmix_wmma_dyn(
+    T_max, count, dim, low_rank, xn_f16=xn_f16, out_f16=out_f16, has_sym_t=is_sym,
+  )
+  out_dt = dtypes.float16 if out_f16 else dtypes.float32
+  out_buf = UOp.alloc((T_max, dim), out_dt, device=ds.device)
+  all_uops = (out_buf, w_u, ds_u, xn_u) + ((T_real,) if is_sym else ())
+
+  def _fxn(*params: UOp) -> UOp:
+    bparams = tuple(
+      p.base if i < 4 else UOp(Ops.PARAM, src=p.src, arg=_dc_replace(p.arg, dtype=dtypes.int32))
+      for i, p in enumerate(params)
+    )
+    sink = UOp.sink(*bparams, arg=KernelInfo(kname))
+    pinfo = ProgramInfo(
+      global_size=gsize, local_size=lsize,
+      params=bparams, globals=(0, 1, 2, 3),
+      outs=(0,), ins=(1, 2, 3),
+    )
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=tuple(sink.toposort())), UOp(Ops.SOURCE, arg=src_cpp)), arg=pinfo)
+
+  res = UOp.custom_kernel(*all_uops, fxn=_fxn)
+  out_u_done = res[0]
+  out_full = Tensor(out_u_done).reshape(1, T_max, dim)
+  out_ret = out_full[:, :T_real, :] if is_sym else out_full
+  mixed_ret = (out_ret.cast(mixed_dtype) if out_ret.dtype != mixed_dtype else out_ret) if save_mixed else None
+
+  dot_ret = None
+  if dot_w is not None:
+    dwf, dw_f16 = _ensure_contig_w(dot_w)
+    dwf = dwf.reshape(dim)
+    t_uop = T_real if is_sym else UOp.const(dtypes.int32, int(T_real))
+    dkern = make_amd_vec_dot_f16_dyn_kernel(T_max, dim, x_f16=out_f16, w_f16=dw_f16)
+    dot_buf = UOp.alloc((T_max,), dtypes.float32, device=ds.device)
+    dcall = dkern.call(dot_buf, out_u_done, dwf.uop, t_uop)
+    df = Tensor(dot_buf.after(dcall)).reshape(1, T_max)
+    dot_ret = df[:, :T_real] if is_sym else df
+
+  return out_ret, mixed_ret, dot_ret
 
 
 if __name__ == "__main__":

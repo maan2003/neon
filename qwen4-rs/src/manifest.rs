@@ -155,6 +155,20 @@ pub struct FileBinding {
 }
 
 #[derive(Debug, Clone)]
+pub struct SafetensorsBinding {
+    /// One tensor (`"tensor": "..."`) or multiple tensors concatenated in order (`"tensors": [...]`).
+    pub tensors: Vec<String>,
+    pub byte_offset: u64,
+    /// Output (or raw slice) byte length (`0` means full tensor(s) length).
+    pub nbytes: usize,
+    /// On-load transform: `"none"`, `"concat_f16"`, `"f16_to_q8_0"`, `"bf16_to_f16"`, `"f16_to_f32"`,
+    /// `"f16_to_f32_add1"`, `"bf16_to_f32"`, `"bf16_to_f32_add1"`, `"neg_exp_bf16_to_f32"`.
+    pub transform: String,
+    /// Optional padded row count (e.g. `272` for `hc_down_inject` `[256+4 -> 272, 8192]` Q8_0).
+    pub pad_rows: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
 pub struct BufferMeta {
     pub id: usize,
     pub kind: String,
@@ -170,6 +184,7 @@ pub struct BufferMeta {
     pub init_file: Option<String>,
     pub gguf_binding: Option<GgufBinding>,
     pub file_binding: Option<FileBinding>,
+    pub safetensors_binding: Option<SafetensorsBinding>,
     pub runtime_slot: Option<RuntimeSlot>,
 }
 
@@ -341,6 +356,38 @@ impl Manifest {
                         offset: fb.get("offset")?.as_u64()?,
                         nbytes: fb.get("nbytes")?.as_u64()? as usize,
                     }),
+                    None => None,
+                },
+                safetensors_binding: match b.get_opt("safetensors_binding") {
+                    Some(sb) => {
+                        let mut tensors = Vec::new();
+                        if let Some(arr) = sb.get_opt("tensors") {
+                            for t in arr.as_arr()? {
+                                tensors.push(t.as_str()?.to_string());
+                            }
+                        } else if let Some(t) = sb.get_opt("tensor") {
+                            tensors.push(t.as_str()?.to_string());
+                        } else {
+                            return Err("safetensors_binding requires 'tensor' or 'tensors'".to_string());
+                        }
+                        if tensors.is_empty() {
+                            return Err("safetensors_binding 'tensors' must be non-empty".to_string());
+                        }
+                        Some(SafetensorsBinding {
+                            tensors,
+                            byte_offset: sb.get_opt("byte_offset").and_then(|v| v.as_u64().ok()).unwrap_or(0),
+                            nbytes: sb.get_opt("nbytes").and_then(|v| v.as_u64().ok()).unwrap_or(0) as usize,
+                            transform: sb
+                                .get_opt("transform")
+                                .and_then(|v| v.as_str().ok())
+                                .unwrap_or("none")
+                                .to_string(),
+                            pad_rows: sb
+                                .get_opt("pad_rows")
+                                .and_then(|v| v.as_u64().ok())
+                                .map(|x| x as usize),
+                        })
+                    }
                     None => None,
                 },
                 runtime_slot: match b.get_opt("runtime_slot") {
@@ -571,6 +618,8 @@ pub struct MoeBankProjSpec {
     pub expert_bytes: usize,
     pub vram_slot: String,
     pub ram_slot: String,
+    pub exl3_k: Option<f64>,
+    pub hf_proj: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -583,6 +632,12 @@ pub struct MoeBankSpec {
     pub vram_device: String,
     pub ram_device: String,
     pub projs: Vec<MoeBankProjSpec>,
+    /// Optional source format (`None` / `"gguf"` for GGUF, `"exl3_packed_proj"` for EXL3 `[trellis|suh|svh]`).
+    pub source_format: Option<String>,
+    /// Optional tensor prefix template for EXL3 MoE (default `"model.language_model.layers.{L}.mlp.experts.{E}"`).
+    pub tensor_prefix: Option<String>,
+    /// Optional EXL3 bitwidth (e.g. `3.5`, `3.0`, `4.0`).
+    pub exl3_k: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -595,6 +650,16 @@ pub struct PleSpec {
     pub pad: i32,
     pub cut_at_pad: bool,
     pub row_bytes: usize,
+    /// Optional PLE format (`None` / `"gguf"` for GGUF IQ4_NL, `"exl3_ngram_trellis"` for EXL3).
+    pub format: Option<String>,
+    /// Optional PLE file name relative to model dir (default `"ngram_embedding.safetensors"`).
+    pub file: Option<String>,
+    /// Optional absolute path emitted by `exl3_ple_meta` (fallback if `file` not inside `model_dir`).
+    pub path: Option<String>,
+    /// Optional decoded staging dtype (`"f32"` / `"f16"` / `"raw"`, e.g. `"f32"` for `Exl3NgramPLETable`).
+    pub decoded_dtype: Option<String>,
+    /// Optional decoded row bytes (e.g. `512` for `f32` `head_dim=128`).
+    pub decoded_row_bytes: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -676,6 +741,12 @@ pub struct EngineManifest {
     pub shared_slots: Vec<SharedSlotSpec>,
     pub moe_banks: Vec<MoeBankSpec>,
     pub ple: Option<PleSpec>,
+    /// Optional weight format (`None` / `"gguf"` vs `"exl3_safetensors"`).
+    pub weight_format: Option<String>,
+    /// Optional default EXL3 safetensors directory path emitted by exporter.
+    pub exl3_dir: Option<String>,
+    /// Optional EXL3 token embedding key prefix (default `"model.language_model.embed_tokens"`).
+    pub embed_key: Option<String>,
 }
 
 impl EngineManifest {
@@ -733,6 +804,8 @@ impl EngineManifest {
                         expert_bytes: p.get("expert_bytes")?.as_u64()? as usize,
                         vram_slot: p.get("vram_slot")?.as_str()?.to_string(),
                         ram_slot: p.get("ram_slot")?.as_str()?.to_string(),
+                        exl3_k: p.get_opt("exl3_k").and_then(|v| v.as_f64().ok()),
+                        hf_proj: p.get_opt("hf_proj").and_then(|v| v.as_str().ok()).map(|s| s.to_string()),
                     });
                 }
                 moe_banks.push(MoeBankSpec {
@@ -755,6 +828,15 @@ impl EngineManifest {
                         .unwrap_or("AMD:1")
                         .to_string(),
                     projs,
+                    source_format: b
+                        .get_opt("source_format")
+                        .and_then(|v| v.as_str().ok())
+                        .map(|s| s.to_string()),
+                    tensor_prefix: b
+                        .get_opt("tensor_prefix")
+                        .and_then(|v| v.as_str().ok())
+                        .map(|s| s.to_string()),
+                    exl3_k: b.get_opt("exl3_k").and_then(|v| v.as_f64().ok()),
                 });
             }
         }
@@ -784,6 +866,11 @@ impl EngineManifest {
                 pad: pj.get_opt("pad").and_then(|v| v.as_i64().ok()).unwrap_or(0) as i32,
                 cut_at_pad: pj.get_opt("cut_at_pad").and_then(|v| v.as_bool().ok()).unwrap_or(true),
                 row_bytes: pj.get_opt("row_bytes").and_then(|v| v.as_u64().ok()).unwrap_or(72) as usize,
+                format: pj.get_opt("format").and_then(|v| v.as_str().ok()).map(|s| s.to_string()),
+                file: pj.get_opt("file").and_then(|v| v.as_str().ok()).map(|s| s.to_string()),
+                path: pj.get_opt("path").and_then(|v| v.as_str().ok()).map(|s| s.to_string()),
+                decoded_dtype: pj.get_opt("decoded_dtype").and_then(|v| v.as_str().ok()).map(|s| s.to_string()),
+                decoded_row_bytes: pj.get_opt("decoded_row_bytes").and_then(|v| v.as_u64().ok()).map(|x| x as usize),
             })
         } else {
             None
@@ -1011,6 +1098,18 @@ impl EngineManifest {
             shared_slots,
             moe_banks,
             ple,
+            weight_format: root
+                .get_opt("weight_format")
+                .and_then(|v| v.as_str().ok())
+                .map(|s| s.to_string()),
+            exl3_dir: root
+                .get_opt("exl3_dir")
+                .and_then(|v| v.as_str().ok())
+                .map(|s| s.to_string()),
+            embed_key: root
+                .get_opt("embed_key")
+                .and_then(|v| v.as_str().ok())
+                .map(|s| s.to_string()),
         })
     }
 }

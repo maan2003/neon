@@ -1014,11 +1014,7 @@ def run_rdna3_qsa_flash_decode(
 
   if dense_mode:
     U_max = 1
-    _zkey = (B, str(dev))
-    _zbuf = _DENSE_DUMMY_I32_CACHE.get(_zkey)
-    if _zbuf is None:
-      _zbuf = Tensor.zeros(B, 1, dtype=dtypes.int32, device=dev).contiguous().realize()
-      _DENSE_DUMMY_I32_CACHE[_zkey] = _zbuf
+    _zbuf = Tensor.zeros(B, 1, dtype=dtypes.int32, device=dev).contiguous()
     up_t = _zbuf
     tm_t = _zbuf
     est_pools = 513
@@ -2377,12 +2373,7 @@ def run_rdna3_qsa_sparse_prefill(
   q_pad = (q.pad_to((B, H, T_max, D)) if isinstance(T_real, UOp) else q).half().contiguous()
   if dense_mode:
     P = 1
-    _zkey = (B, str(dev))
-    _zbuf = _DENSE_DUMMY_U8_CACHE.get(_zkey)
-    if _zbuf is None:
-      _zbuf = Tensor.zeros(B, 1, dtype=dtypes.uint8, device=dev).contiguous().realize()
-      _DENSE_DUMMY_U8_CACHE[_zkey] = _zbuf
-    p_pad = _zbuf
+    p_pad = Tensor.zeros(B, 1, dtype=dtypes.uint8, device=dev).contiguous()
   else:
     assert picked is not None
     P = int(picked.max_shape[-1])
@@ -2415,7 +2406,7 @@ def run_rdna3_qsa_sparse_prefill(
       scalar_uops=[sp_uop, tr_uop],
     )[0]
 
-  out_pad = Tensor.empty(B, H, T_max, D, dtype=dtypes.float32, device=dev)
+  out_pad = Tensor(UOp.alloc((B, H, T_max, D), dtypes.float32, device=dev, bind_on_realize=False))
   is_dyn_t = isinstance(T_real, UOp)
   dyn_gs_en = os.environ.get("RDNA3_QSA_DYN_GS", "1") != "0"
   if is_rdna3_qsa_sp_prefill_wmma_enabled() and (H // H_KV) == 8 and D == 256 and T_max >= 16:

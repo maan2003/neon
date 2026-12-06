@@ -61,9 +61,38 @@ from moe_cache import (
   BankSignature,
   FrequencyHysteresisPolicy,
   _UIR_MAX_NUM_EXPERTS,
-  _proj_expert_bytes,
+  _proj_expert_bytes as _gguf_proj_expert_bytes,
   _publish_vram_writes,
 )
+
+_EXL3_QTYPE_BASE = 1000
+
+
+def _is_exl3_qtype(qtype: int | None) -> bool:
+  return qtype is not None and int(qtype) >= _EXL3_QTYPE_BASE
+
+
+def _exl3_k_from_qtype(qtype: int) -> float:
+  return (int(qtype) - _EXL3_QTYPE_BASE) / 2.0
+
+
+def _proj_expert_bytes(qtype: int, out_f: int, in_f: int) -> int:
+  if _is_exl3_qtype(qtype):
+    from rdna3_exl3_kernels import exl3_moe_slot_bytes
+    return exl3_moe_slot_bytes(_exl3_k_from_qtype(qtype), in_f, out_f)
+  return _gguf_proj_expert_bytes(qtype, out_f, in_f)
+
+
+def _excl_amd_arch(dev: str) -> int | None:
+  tgt = _amd_target(dev)
+  if tgt is not None:
+    return tgt[0]
+  try:
+    if "gfx11" in str(Device[dev].renderer.target):
+      return 11
+  except Exception:
+    pass
+  return None
 
 # ---------------------------------------------------------------------------
 # Fast GIL-releasing libc.pread helper (zero-copy direct read into host.addr)
@@ -212,6 +241,14 @@ class ExpertFileSource:
 
   def expert_offset(self, expert_id: int) -> int:
     return self.base_offset + expert_id * self.expert_bytes
+
+  def filepaths(self) -> tuple[str, ...]:
+    return (self.filepath,) if self.filepath else ()
+
+  def read_expert_into(
+    self, fds: dict[str, int], expert_id: int, dst_addr: int, dst_mv: memoryview, dst_off: int,
+  ) -> None:
+    _pread_into_buffer(fds[self.filepath], dst_addr, dst_mv, dst_off, self.expert_bytes, self.expert_offset(expert_id))
 
 
 # ---------------------------------------------------------------------------
@@ -1151,7 +1188,7 @@ _EXCL_FUSED_PREFILL_ROUTER = bool(int(os.environ.get("EXCL_FUSED_PREFILL_ROUTER"
 
 
 def _can_grouped_bank_proj(bproj: _ExclBankProj, B: int, Tm: int, slots: int, num_experts: int, arch: int | None) -> bool:
-  if not _EXCL_GROUPED_MOE or arch != 11 or bproj.ggml_type not in _QUANT_TYPES:
+  if not _EXCL_GROUPED_MOE or arch != 11 or (bproj.ggml_type not in _QUANT_TYPES and not _is_exl3_qtype(bproj.ggml_type)):
     return False
   tokens_total = B * Tm * slots
   if num_experts < 1 or num_experts > _UIR_MAX_NUM_EXPERTS:
@@ -1411,15 +1448,15 @@ class ExclusiveMoECache:
     self.k = model.config.num_experts_per_tok
     assert self.num_experts > 0 and self.k > 0, "Model does not appear to be an MoE Transformer"
 
-    vram_target = _amd_target(self.vram_device)
-    self.vram_arch = vram_target[0] if vram_target is not None else None
+    self.vram_arch = _excl_amd_arch(self.vram_device)
 
-    # Open read-only file descriptors for every unique GGUF file referenced by expert_file_sources
+    # Open read-only file descriptors for every unique file referenced by expert_file_sources
     self._fds: dict[str, int] = {}
     for srcs in expert_file_sources.values():
       for src in srcs.values():
-        if src.filepath and src.filepath not in self._fds:
-          self._fds[src.filepath] = os.open(src.filepath, os.O_RDONLY)
+        for fp in src.filepaths():
+          if fp and fp not in self._fds:
+            self._fds[fp] = os.open(fp, os.O_RDONLY)
 
     # 1. Group layers by BankSignature
     grouped: dict[BankSignature, list[tuple[int, FFNBlock, dict[str, ExpertFileSource]]]] = {}
@@ -1511,8 +1548,7 @@ class ExclusiveMoECache:
     self.layer_by_id: dict[int, ExclusiveCachedLayer] = {}
     for cache_idx, (il, blk, bank, srcs) in enumerate(cached_specs):
       bank.layer_ids.append(il)
-      ram_target = _amd_target(bank.ram_device)
-      ram_arch = ram_target[0] if ram_target is not None else None
+      ram_arch = _excl_amd_arch(bank.ram_device)
 
       smv_view = self.slot_map_vram_buf.view(self.num_experts * 4, cache_idx * self.num_experts * 4).ensure_allocated()
       smr_view = self.slot_map_ram_buf.view(self.num_experts * 4, cache_idx * self.num_experts * 4).ensure_allocated()
@@ -1932,9 +1968,10 @@ class ExclusiveMoECache:
         for eid in range(self.num_experts):
           is_vram, slot = assignments[(cl.cache_idx, eid)]
           dst = vp if is_vram else rp
-          _pread_into_buffer(fd, dst.host_addr, dst.host_mv, slot * eb, eb, src.expert_offset(eid))
+          src.read_expert_into(self._fds, eid, dst.host_addr, dst.host_mv, slot * eb)
         # Drop OS page cache immediately after each projection (~100-144 MiB)
-        _fadvise_dontneed(fd, base_off, eb * self.num_experts)
+        if not _is_exl3_qtype(src.ggml_type):
+          _fadvise_dontneed(fd, base_off, eb * self.num_experts)
 
     _publish_vram_writes()
     self._init_load_s = time.perf_counter() - t0
@@ -2004,15 +2041,38 @@ class ExclusiveMoECache:
     blk = cl.block
     bank = cl.bank
     vram_luts = (
-      {p: self._get_cached_lut(vp.ggml_type, vp.device) for p, vp in bank.vram_projs.items()}
+      {p: self._get_cached_lut(vp.ggml_type, vp.device) for p, vp in bank.vram_projs.items() if not _is_exl3_qtype(vp.ggml_type)}
       if cl.vram_arch is not None
       else {}
     )
     ram_luts = (
-      {p: self._get_cached_lut(rp.ggml_type, rp.device) for p, rp in bank.ram_projs.items()}
+      {p: self._get_cached_lut(rp.ggml_type, rp.device) for p, rp in bank.ram_projs.items() if not _is_exl3_qtype(rp.ggml_type)}
       if cl.ram_arch is not None
       else {}
     )
+
+    def _run_exl3_decode_side(projs, sel_b, h_in, prb_in, pk_route, dev_is_apu: bool, out_fp16: bool) -> Tensor:
+      from rdna3_exl3_kernels import exl3_moe_decode_layer
+      _g, _u, _d = projs["gate"], projs["up"], projs["down"]
+      k_val = _exl3_k_from_qtype(_g.ggml_type)
+      if pk_route is None:
+        pk = Tensor.stack(
+          sel_b.cast(dtypes.int32).bitcast(dtypes.uint32),
+          prb_in.float().bitcast(dtypes.uint32),
+          dim=0,
+        ).contiguous()
+      else:
+        pk = pk_route
+      t_cur = int(pk.shape[2])
+      if t_cur in (4, 5, 6, 7, 8):
+        return exl3_moe_decode_layer(h_in, _g.tensor, _u.tensor, _d.tensor, pk, k_val, _g.n_slots, dev_is_apu=dev_is_apu, out_fp16=out_fp16)
+      assert 1 <= t_cur < 4, f"unexpected EXL3 decode T={t_cur}"
+      pad_t = 4 - t_cur
+      h_pad = h_in.pad(((0, 0), (0, pad_t), (0, 0), (0, 0))) if h_in.ndim == 4 else h_in.pad(((0, 0), (0, pad_t), (0, 0)))
+      sel_pad = pk[0].bitcast(dtypes.int32).pad(((0, 0), (0, pad_t), (0, 0)), value=-1).bitcast(dtypes.uint32)
+      prb_pad = pk[1].pad(((0, 0), (0, pad_t), (0, 0)), value=0)
+      pk_pad = Tensor.stack(sel_pad, prb_pad, dim=0).contiguous()
+      return exl3_moe_decode_layer(h_pad, _g.tensor, _u.tensor, _d.tensor, pk_pad, k_val, _g.n_slots, dev_is_apu=dev_is_apu, out_fp16=out_fp16)[:, :t_cur, :]
 
     def _exclusive_feed_forward(x: Tensor, tokens: Tensor | None = None, *, return_parts: bool = False, sh_gl_pre: Tensor | None = None):
       h = (blk.ffn_routed_down(x) if blk.config.expert_latent_dim else x).unsqueeze(2)  # (B, T, 1, D)
@@ -2058,8 +2118,11 @@ class ExclusiveMoECache:
             try:
               import rdna3_moe_kernels as _rk_chk
               _rg, _ru, _rd = bank.ram_projs["gate"], bank.ram_projs["up"], bank.ram_projs["down"]
-              _ram_is_apu = bool(_rk_chk._is_apu_device(_rg.device))
-              _can_ram_t3_f16 = bool(_rk_chk.can_fused_moe_t3(_rg.ggml_type, _ru.ggml_type, _rd.ggml_type, B_cur, T, slots_cur, _rg.out_features, _rg.in_features, cl.ram_arch, _rk_chk.is_standard_swiglu(blk.config), dev_is_apu=_ram_is_apu))
+              if _is_exl3_qtype(_rg.ggml_type):
+                _can_ram_t3_f16 = True
+              else:
+                _ram_is_apu = bool(_rk_chk._is_apu_device(_rg.device))
+                _can_ram_t3_f16 = bool(_rk_chk.can_fused_moe_t3(_rg.ggml_type, _ru.ggml_type, _rd.ggml_type, B_cur, T, slots_cur, _rg.out_features, _rg.in_features, cl.ram_arch, _rk_chk.is_standard_swiglu(blk.config), dev_is_apu=_ram_is_apu))
             except ImportError:
               _can_ram_t3_f16 = False
           _ram_f16_in = _can_ram_t3_f16 and _AMD_MOE_FP16_IN
@@ -2083,9 +2146,14 @@ class ExclusiveMoECache:
             h_r, sel_r, probs_r = h_f32, sel_ram, probs
           def _run_side_fast(projs, sel_b, h_in, prb_in, arch_s, luts_s, pk_route=None, gu_in_f16=False, dn_out_f16=False, pre_xh2=None):
             if not blk.config.expert_gate_up:
+              _g = projs["gate"]
+              if _is_exl3_qtype(_g.ggml_type) and arch_s == 11:
+                import rdna3_moe_kernels as _rk
+                _is_apu = bool(_rk._is_apu_device(_g.device))
+                return _run_exl3_decode_side(projs, sel_b, h_in, prb_in, pk_route, _is_apu, out_fp16=dn_out_f16)
               try:
                 import rdna3_moe_kernels as _rk
-                _g, _u, _d = projs["gate"], projs["up"], projs["down"]
+                _u, _d = projs["up"], projs["down"]
                 _is_apu = bool(_rk._is_apu_device(_g.device))
                 if _rk.can_fused_moe_t3(_g.ggml_type, _u.ggml_type, _d.ggml_type, B_cur, T, slots_cur, _g.out_features, _g.in_features, arch_s, _rk.is_standard_swiglu(blk.config), dev_is_apu=_is_apu):
                   return _rk.fused_moe_t3_layer(h_in, _g.tensor, _u.tensor, _d.tensor, sel_b, prb_in, _g.ggml_type, _d.ggml_type, _g.n_slots, lut_gu=luts_s.get("gate"), lut_dn=luts_s.get("down"), dev_is_apu=_is_apu, packed_route=pk_route, gu_in_fp16=gu_in_f16, dn_out_fp16=dn_out_f16, pre_xh2=pre_xh2)
@@ -2158,7 +2226,11 @@ class ExclusiveMoECache:
           if _rk_fp.RDNA3_WMMA_V3 and _rk_fp.is_standard_swiglu(blk.config):
             _rg, _ru, _rd = bank.ram_projs["gate"], bank.ram_projs["up"], bank.ram_projs["down"]
             _vg, _vu, _vd = bank.vram_projs["gate"], bank.vram_projs["up"], bank.vram_projs["down"]
-            if (
+            _exl3_fp = (
+              _is_exl3_qtype(_rg.ggml_type) and _is_exl3_qtype(_vg.ggml_type)
+              and cl.ram_arch == 11 and cl.vram_arch == 11
+            )
+            if _exl3_fp or (
               _rk_fp.can_fused_wmma_prefill_layer(_rg.ggml_type, _ru.ggml_type, _rd.ggml_type, Tm_fp, cl.k, _rg.out_features, _rg.in_features, cl.num_experts, cl.ram_arch, True, _rg.device)
               and _rk_fp.can_fused_wmma_prefill_layer(_vg.ggml_type, _vu.ggml_type, _vd.ggml_type, Tm_fp, cl.k, _vg.out_features, _vg.in_features, cl.num_experts, cl.vram_arch, True, _vg.device)
             ):
@@ -2185,6 +2257,16 @@ class ExclusiveMoECache:
               def _call_wmma_prefill_boxed(h_in_p, g_p, u_p, d_p, sel_p, smap_p, prb_p, luts_p):
                 @_tg_fn(precompile=True, allow_implicit=True)
                 def _wmma_side(_h, _sel, _prb):
+                  if _is_exl3_qtype(g_p.ggml_type):
+                    from exl3_model import exl3_moe_prefill_wmma_layer
+                    return exl3_moe_prefill_wmma_layer(
+                      _h, g_p.tensor, u_p.tensor, d_p.tensor,
+                      _sel, smap_p, _prb,
+                      _exl3_k_from_qtype(g_p.ggml_type), g_p.n_slots, cl.num_experts,
+                      dev_is_apu=bool(_rk_fp._is_apu_device(g_p.device)),
+                      m_tile=32,
+                      out_fp16=(g_p.device != x.device and _EXCL_PREFILL_OUT_FP16),
+                    )
                   return _rk_fp.fused_wmma_prefill_layer(
                     _h, g_p.tensor, u_p.tensor, d_p.tensor,
                     _sel, smap_p, _prb,
@@ -2302,13 +2384,13 @@ class ExclusiveMoECache:
           if _rk_pp.RDNA3_WMMA_V3 and _rk_pp.is_standard_swiglu(blk.config):
             if use_grouped_ram:
               _rg, _ru, _rd = bank.ram_projs["gate"], bank.ram_projs["up"], bank.ram_projs["down"]
-              _use_v3_fp16_ram = _rk_pp.can_fused_wmma_prefill_layer(
+              _use_v3_fp16_ram = (_is_exl3_qtype(_rg.ggml_type) and cl.ram_arch == 11) or _rk_pp.can_fused_wmma_prefill_layer(
                 _rg.ggml_type, _ru.ggml_type, _rd.ggml_type, Tm, slots_cur,
                 _rg.out_features, _rg.in_features, cl.num_experts, cl.ram_arch, True, _rg.device,
               )
             if use_grouped_vram:
               _vg, _vu, _vd = bank.vram_projs["gate"], bank.vram_projs["up"], bank.vram_projs["down"]
-              _use_v3_fp16_vram = _rk_pp.can_fused_wmma_prefill_layer(
+              _use_v3_fp16_vram = (_is_exl3_qtype(_vg.ggml_type) and cl.vram_arch == 11) or _rk_pp.can_fused_wmma_prefill_layer(
                 _vg.ggml_type, _vu.ggml_type, _vd.ggml_type, Tm, slots_cur,
                 _vg.out_features, _vg.in_features, cl.num_experts, cl.vram_arch, True, _vg.device,
               )
@@ -2356,6 +2438,21 @@ class ExclusiveMoECache:
       probs = _p_src.float().contiguous()
 
       def _proj_side(projs, sel_bank_t, sel_local_t, slot_map_t, h_in, probs_in, arch_s, luts_s, use_grp):
+        if not blk.config.expert_gate_up and _is_exl3_qtype(projs["gate"].ggml_type) and arch_s == 11:
+          import rdna3_moe_kernels as _rk
+          _g, _u, _d = projs["gate"], projs["up"], projs["down"]
+          _is_apu = bool(_rk._is_apu_device(_g.device))
+          if use_grp:
+            from exl3_model import exl3_moe_prefill_wmma_layer
+            return exl3_moe_prefill_wmma_layer(
+              h_in, _g.tensor, _u.tensor, _d.tensor,
+              sel_local_t, slot_map_t, probs_in,
+              _exl3_k_from_qtype(_g.ggml_type), _g.n_slots, cl.num_experts,
+              dev_is_apu=_is_apu,
+              m_tile=32,
+              out_fp16=(_g.device != x.device and _EXCL_PREFILL_OUT_FP16),
+            )
+          return _run_exl3_decode_side(projs, sel_bank_t, h_in, probs_in, None, _is_apu, out_fp16=False)
         # RDNA3 Fused T=3 MoE (2.08x on RX 7600S: replaces gate+up+SwiGLU+down+reduce with 2 fused HIP kernels!)
         if not blk.config.expert_gate_up and not use_grp:
           try:
@@ -2545,10 +2642,9 @@ class ExclusiveMoECache:
       src = cl_cold.file_sources[pname]
       rp = bank.ram_projs[pname]
       eb = src.expert_bytes
-      fd = self._fds[src.filepath]
-      foff = src.expert_offset(cold_e)
-      _pread_into_buffer(fd, rp.host_addr, rp.host_mv, r_spare * eb, eb, foff)
-      _fadvise_dontneed(fd, foff, eb)
+      src.read_expert_into(self._fds, cold_e, rp.host_addr, rp.host_mv, r_spare * eb)
+      if not _is_exl3_qtype(src.ggml_type):
+        _fadvise_dontneed(self._fds[src.filepath], src.expert_offset(cold_e), eb)
       total_b += eb
     return total_b, (time.perf_counter() - t0) * 1000.0
 
@@ -2797,10 +2893,9 @@ class ExclusiveMoECache:
           src = cl_cold.file_sources[pname]
           rp = bank.ram_projs[pname]
           eb = src.expert_bytes
-          fd = self._fds[src.filepath]
-          foff = src.expert_offset(cold_e)
-          _pread_into_buffer(fd, rp.host_addr, rp.host_mv, r_slot * eb, eb, foff)
-          _fadvise_dontneed(fd, foff, eb)
+          src.read_expert_into(self._fds, cold_e, rp.host_addr, rp.host_mv, r_slot * eb)
+          if not _is_exl3_qtype(src.ggml_type):
+            _fadvise_dontneed(self._fds[src.filepath], src.expert_offset(cold_e), eb)
           total_b += eb
         return total_b
 
