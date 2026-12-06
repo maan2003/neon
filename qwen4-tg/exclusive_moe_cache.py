@@ -280,10 +280,12 @@ def resolve_kv_device(
     - `None` / `"AMD:0"`: all 11 QSA KV caches on AMD:0 VRAM (current default, ~1.25 ms 10L)
     - `"AMD:0:host"`: 10 trunk QSA on AMD:0 host-pinned DDR5 via PCIe 4.0 x8 (ZERO cross-GPU hops,
       ~3.66 ms 10L, +660 MiB VRAM @ 32K); blk.40 stays on AMD:0 VRAM for <=32K, auto-offloaded >32K (+2.27 GiB @ 100K!)
+    - `"AMD:0:host:kpvram"`: `kv_state` (1,360 MiB @ 128K Q8_0) + `cache_kg` (320 MiB) on AMD:0 host-pinned DDR5,
+      while keeping `cache_kp` (80 MiB @ 128K) in AMD:0 VRAM (0.31 ms vs 6.0 ms/rnd indexer scan!)
     - `"AMD:0:host:all"`: all 11 QSA (incl. blk.40) on AMD:0 host-pinned DDR5 (+726 MiB @ 32K)
     - `"AMD:1"` / `"AMD:1:all"`: 780M USERPTR DDR5 (experimental cross-GPU path)
-    - `"auto"`: `"AMD:0:host:all"` when max_context > 32768 (avoids >1.4 GiB VRAM pressure with 0 cross-GPU hops),
-      else `"AMD:0"` VRAM
+    - `"auto"`: `"AMD:0:host:kpvram"` when max_context > 32768 (avoids 1.36 GiB VRAM pressure with 0 cross-GPU hops
+      and keeps `cache_kp` in VRAM), else `"AMD:0"` VRAM
     - Any explicit device (e.g. `"CPU"`, `"NULL:1"`): `(spec, False, True)` for testing
   """
   spec = (kv_device or "AMD:0").strip()
@@ -298,10 +300,14 @@ def resolve_kv_device(
     return ("AMD:1", True, max_context > 32768)
   if sl == "amd:1:all":
     return ("AMD:1", True, True)
-  if sl == "amd:0:host":
+  if sl in ("amd:0:host", "amd:0:host:kpvram"):
     return ("AMD:0", True, max_context > 32768)
-  if sl == "amd:0:host:all":
+  if sl in ("amd:0:host:all", "amd:0:host:kpvram:all"):
     return ("AMD:0", True, True)
+  if sl.endswith(":host:kpvram:all"):
+    return (spec[:-16], True, True)
+  if sl.endswith(":host:kpvram"):
+    return (spec[:-12], True, max_context > 32768)
   if sl.endswith(":host:all"):
     return (spec[:-9], True, True)
   if sl.endswith(":host"):
@@ -310,6 +316,24 @@ def resolve_kv_device(
     base = spec[:-4]
     return (base, base.upper().startswith("AMD:1"), True)
   return (spec, spec.upper().startswith("AMD:1"), True)
+
+
+def resolve_kv_kp_vram(kv_device: str | None, max_context: int) -> bool:
+  """Return True when QSA `cache_kp` (80 MiB @ 128K) should stay in AMD:0 VRAM even with host-pinned `kv_state`.
+
+  Keeping `cache_kp` in VRAM avoids a ~6 ms/round PCIe bottleneck on `rdna3_idx_score` at 128K while
+  still freeing 1,360 MiB of Q8_0 `kv_state` VRAM (+256 MiB net VRAM gain vs 32K VRAM-KV!).
+  """
+  if os.environ.get("QWEN4_KP_HOST", "0") == "1":
+    return False
+  if os.environ.get("QWEN4_KP_VRAM", "0") == "1":
+    return True
+  sl = (kv_device or "AMD:0").strip().lower()
+  if ":kpvram" in sl:
+    return True
+  if sl == "auto" and max_context > 32768:
+    return True
+  return False
 
 
 def compute_auto_vram_budget_mb(
@@ -329,21 +353,23 @@ def compute_auto_vram_budget_mb(
   Keeps steady Used ~7.5-7.8 GB on an 8 GiB RX 7600S (8176 MiB):
     - max_context <= 8192: 350 MiB scratch reserve (full 5120 MiB @ 4K, 5027 MiB @ 8K!)
     - max_context >  8192: 600 MiB scratch reserve (+ chunk_reserve for cs > 128) for sparse prefill headroom:
-        * kv_device="AMD:0"      (cs=64): ~5120 @ 4K, ~4592 @ 16K, ~4221 @ 32K, ~2644 @ 100K
-        * kv_device="AMD:0:host" (cs=64): ~5202 @ 4K, ~4922 @ 16K, ~4881 @ 32K (+660 MiB!), ~4913 @ 100K (+2269 MiB!)
+        * kv_device="AMD:0"             (cs=64): ~5120 @ 4K, ~4592 @ 16K, ~4221 @ 32K, ~2644 @ 100K
+        * kv_device="AMD:0:host:kpvram" (cs=64): keeps 1,360 MiB Q8_0 KV in DDR5 & 80 MiB `cache_kp` in VRAM @ 128K!
   """
   vtot = detect_discrete_vram_mb() if vram_total_mb is None else float(vram_total_mb)
   eff_scratch = (350.0 if max_context <= 8192 else 600.0) if scratch_reserve_mb is None else float(scratch_reserve_mb)
   static_mb = 2139.3 + (432.0 if blk40_vram else 0.0)
   kv_dev, kv_host, include_blk40 = resolve_kv_device(kv_device, max_context, ram_device)
+  kp_vram = resolve_kv_kp_vram(kv_device, max_context)
   kv_offloaded = kv_host or (kv_dev.upper() != "AMD:0")
   n_qsa_vram = (0 if include_blk40 else 1) if kv_offloaded else 11
+  n_kp_vram = (10 if blk40_vram is False else 11) if (kv_offloaded and kp_vram and kv_dev.upper() == "AMD:0") else n_qsa_vram
   kv_mb = n_qsa_vram * 2 * 2 * max_context * 256 * 2 / 1048576.0
   kg_mb = 0.0 if (host_cache_kg or kv_offloaded or max_context <= 2048) else (n_qsa_vram * max_context * 128 * 2 / 1048576.0)
-  kp_mb = 0.0 if (max_context <= 2048 or n_qsa_vram == 0) else (n_qsa_vram * (max_context // 4) * 128 * 2 / 1048576.0)
-  # 1x shared freqs_cis stays on AMD:0 for Q/K RoPE (16 MiB @ 32K, 50 MiB @ 100K)
+  kp_mb = 0.0 if (max_context <= 2048 or n_kp_vram == 0) else (n_kp_vram * (max_context // 4) * 128 * 2 / 1048576.0)
+  # 1x shared freqs_cis stays on AMD:0 for Q/K RoPE (64 f32 = 256 B/pos: 8.25 MiB @ 32K, 32.25 MiB @ 128K)
   n_freqs = 1 if share_freqs_cis else max(1, n_qsa_vram)
-  freqs_mb = n_freqs * (max_context + 32) * 32 * 4 * 4 / 1048576.0
+  freqs_mb = n_freqs * (max_context + max(int(chunk_size), 32)) * 64 * 4 / 1048576.0
   gdn_ple_mb = 42.1
   # Extra activation reserve for large prefill chunks (e.g. cs=512 -> +192 MiB for QKV/GDN/MoE/Indexer buffers)
   chunk_reserve_mb = max(0.0, (int(chunk_size) - 128) * 0.5)

@@ -402,10 +402,11 @@ def index_qwen4_engine_buffers(
     idx_mod = getattr(blk, "indexer", None)
     if idx_mod is not None:
       idx_kv_host = bool(getattr(idx_mod, "_kv_host_pinned", kv_host_flag))
+      kp_vram_flag = bool(getattr(idx_mod, "_kp_vram", getattr(blk, "_kp_vram", False)))
       for attr, prefix in (("cache_kp", "cache_kp"), ("cache_kg", "cache_kg")):
         t = getattr(idx_mod, attr, None)
         if isinstance(t, Tensor) and _safe_uop_buffer(t.uop) is not None:
-          is_h = idx_kv_host or (prefix == "cache_kg")
+          is_h = (prefix == "cache_kg") or (idx_kv_host and not (prefix == "cache_kp" and kp_vram_flag))
           reg.register_slot(t, f"{prefix}_{layer_idx}", prefix, str(t.device), int(t.nbytes()), host=is_h, layer=layer_idx)
 
     ple_mod = getattr(blk, "ple", None)
@@ -518,6 +519,45 @@ def index_qwen4_engine_buffers(
     if hasattr(mtp, "block"):
       _register_block_states(mtp.block, 40)
     _walk_weights(mtp, "", mtp_key_to_gguf, set())
+
+  # 3b. Pack unique RoPE `freqs_cis` / `_kv_freqs_cis` tables ONCE into `freqs_cis.bin` (file_binding)!
+  #     Critical for 128K+ context where `freqs_cis` is 33.75 MiB (> 16 MiB init_data cap) and would
+  #     otherwise be duplicated across 30+ subgraphs (~1 GiB disk & ~1 GiB cold-boot reads)!
+  if out_dir is not None:
+    rope_tensors: list[tuple[str, Any, Any]] = []
+    rope_seen: set[int] = set()
+    rope_blks = list(getattr(model, "blk", [])) if model is not None else []
+    if mtp is not None and hasattr(mtp, "block"):
+      rope_blks.append(mtp.block)
+    for bi, blk in enumerate(rope_blks):
+      for attr in ("freqs_cis", "_kv_freqs_cis"):
+        ft = getattr(blk, attr, None)
+        if isinstance(ft, Tensor):
+          u_f = _find_backing_buffer_uop(ft.uop)
+          b_f = _safe_uop_buffer(u_f)
+          if b_f is not None and id(b_f) not in rope_seen:
+            rope_seen.add(id(b_f))
+            rope_tensors.append((f"{attr}_{bi}", b_f, u_f))
+    if rope_tensors:
+      fc_path = out_dir / "freqs_cis.bin"
+      fc_off = 0
+      fc_cnt = 0
+      with open(fc_path, "wb") as fcf:
+        for rname, b_obj, u_obj in rope_tensors:
+          raw = _read_buffer_bytes(b_obj)
+          if raw is None or len(raw) == 0:
+            continue
+          pad = (64 - (fc_off % 64)) % 64
+          if pad:
+            fcf.write(bytes(pad))
+            fc_off += pad
+          fcf.write(raw)
+          reg.register_file_binding(b_obj, "freqs_cis.bin", fc_off, len(raw), rname)
+          reg.register_file_binding(u_obj, "freqs_cis.bin", fc_off, len(raw), rname)
+          fc_off += len(raw)
+          fc_cnt += 1
+      if fc_cnt > 0:
+        print(f"  [RoPE] Packed {fc_cnt} unique freqs_cis table(s) ({fc_off / 1048576:.2f} MiB) -> {fc_path.name}", flush=True)
 
   # 4. Speculative runner persistent rollback (single-K & dynamic-K `_rollbacks`) + static token/param buffers
   if runner is not None:
@@ -731,7 +771,7 @@ def annotate_and_finalize_graph(
   input_slot_names: dict[int, tuple[str, str]] | None = None,
   output_slot_names: dict[int, tuple[str, str]] | None = None,
   gpu_only_slots: set[str] | None = None,
-  save_small_unmatched_max_bytes: int = 16 * 1024 * 1024,
+  save_small_unmatched_max_bytes: int = 64 * 1024 * 1024,
 ) -> dict[str, Any]:
   """Export one TinyJit graph and bind EVERY buffer to `gguf_binding`, `runtime_slot`, or `init_data`."""
   m = export_linear_to_bundle(
@@ -2119,8 +2159,8 @@ def main() -> None:
   ap.add_argument("--gguf", type=str, default="/home/user/models/qwen4-35b/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf")
   ap.add_argument("--exl3-dir", type=str, default=None, help="Optional EXL3 safetensors directory (turboderp/Qwen4-35B-A3B-exl3); keeps --gguf intact")
   ap.add_argument("--drafter", choices=("mtp", "dflash2"), default="mtp")
-  ap.add_argument("--max-context", type=int, default=4096, help="Max context window (e.g. 32768 for 32K dense+sparse export)")
-  ap.add_argument("--kv-device", type=str, default="AMD:0", help="QSA KV cache placement (e.g. AMD:0 or AMD:0:host)")
+  ap.add_argument("--max-context", type=int, default=4096, help="Max context window (e.g. 32768 for 32K, 131072 for 128K dense+sparse export)")
+  ap.add_argument("--kv-device", type=str, default="AMD:0", help="QSA KV cache placement (e.g. AMD:0, AMD:0:host, AMD:0:host:kpvram, or auto)")
   ap.add_argument("--chunk-size", type=int, default=64, help="Prefill chunk size (e.g. 512 for bulk 32K prefill)")
   ap.add_argument("--tail-chunk-size", type=int, default=0, help="Optional smaller tail prefill chunk size (e.g. 128 when --chunk-size 512; 0 = disabled)")
   ap.add_argument("--vram-budget-mb", type=float, default=0.0, help="Dynamic VRAM cache budget MiB (0 = auto-max)")

@@ -2048,6 +2048,532 @@ pub fn expand_moe_banks_vram(
     })
 }
 
+/// Standard 128K context window (4× 32K, well within Qwen4-35B-A3B's native 1M RoPE range).
+pub const CONTEXT_128K: usize = 131_072;
+/// Native `max_position_embeddings` of Qwen4-35B-A3B (`rope_theta = 10_000_000`, `rope_type = "default"`).
+pub const QWEN4_NATIVE_MAX_CONTEXT: usize = 1_048_576;
+
+/// Runtime KV/indexer placement policy on single-GPU (`AMD:0`) AOT bundles.
+///
+/// Because RDNA3 KFD maps both VRAM (`VramRebar`/`VramDeviceOnly`) and host-pinned DDR5
+/// (`HostUserptr`) into `AMD:0`'s flat 64-bit GPU VA space, the exact same compiled `.hsaco`
+/// kernels work with zero re-export under any placement:
+/// - `Bundle`: keep exact `host` flags recorded in `engine.json`
+/// - `Vram`: `kv_state_*` + `cache_kp_*` in `AMD:0` VRAM, `cache_kg_*` host-pinned
+/// - `HostKpVram`: `kv_state_*` (1,360 MiB @ 128K Q8_0) + `cache_kg_*` (320 MiB) in host-pinned DDR5,
+///   while keeping `cache_kp_*` (80 MiB @ 128K) in `AMD:0` VRAM (0.31 ms vs 6.0 ms/rnd indexer scan
+///   and +256 MiB net VRAM gain vs 32K VRAM-KV = +192 extra hot MoE experts!)
+/// - `Host`: `kv_state_*`, `cache_kg_*`, `cache_kp_*` all in host-pinned DDR5
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KvPlacement {
+    #[default]
+    Bundle,
+    Vram,
+    HostKpVram,
+    Host,
+}
+
+impl KvPlacement {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bundle" | "default" | "auto" => Ok(Self::Bundle),
+            "vram" | "amd:0" => Ok(Self::Vram),
+            "host-kpvram" | "host_kpvram" | "kpvram" | "amd:0:host:kpvram" => Ok(Self::HostKpVram),
+            "host" | "amd:0:host" | "amd:0:host:all" => Ok(Self::Host),
+            other => Err(format!(
+                "invalid --kv-placement '{}' (expected bundle|vram|host-kpvram|host)",
+                other
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bundle => "bundle",
+            Self::Vram => "vram",
+            Self::HostKpVram => "host-kpvram",
+            Self::Host => "host",
+        }
+    }
+}
+
+/// Full engine open configuration supporting `--max-context` and `--kv-placement`.
+#[derive(Debug, Clone)]
+pub struct EngineOpenOptions {
+    pub ple_cache_mb: usize,
+    pub vram_extra_mb: usize,
+    pub gtt_2hop: bool,
+    pub max_context: Option<usize>,
+    pub kv_placement: KvPlacement,
+}
+
+impl Default for EngineOpenOptions {
+    fn default() -> Self {
+        Self {
+            ple_cache_mb: 384,
+            vram_extra_mb: 0,
+            gtt_2hop: false,
+            max_context: None,
+            kv_placement: KvPlacement::Bundle,
+        }
+    }
+}
+
+/// Exact KV / QSA indexer / RoPE / DFlash-2 memory breakdown for a given context length & placement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KvMemoryBudget {
+    pub max_context: usize,
+    pub kv_state_bytes: usize,
+    pub cache_kg_bytes: usize,
+    pub cache_kp_bytes: usize,
+    pub freqs_cis_bytes: usize,
+    pub dflash_kv_bytes: usize,
+    pub vram_bytes: usize,
+    pub host_bytes: usize,
+    /// Signed VRAM delta vs 32K Q8_0 VRAM-KV baseline (`340 + 20 + 8.25 = 368.25 MiB` excluding constant DFlash KV).
+    pub delta_vram_vs_32k_vram_bytes: i64,
+}
+
+/// Compute exact VRAM vs host-pinned RAM footprint for Qwen4-35B-A3B hybrid GDN + QSA + DFlash-2.
+pub fn compute_kv_memory_budget(
+    max_context: usize,
+    n_full_attn_layers: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    kv_q8: bool,
+    kpool: usize,
+    idx_head_dim: usize,
+    chunk_pad: usize,
+    dflash_kv_window: usize,
+    placement: KvPlacement,
+) -> KvMemoryBudget {
+    let row_bytes = if kv_q8 {
+        head_dim + (head_dim / 32) * 2
+    } else {
+        head_dim * 2
+    };
+    let kv_state_bytes = n_full_attn_layers
+        .saturating_mul(2)
+        .saturating_mul(n_kv_heads)
+        .saturating_mul(max_context)
+        .saturating_mul(row_bytes);
+    let cache_kg_bytes = n_full_attn_layers
+        .saturating_mul(max_context)
+        .saturating_mul(idx_head_dim)
+        .saturating_mul(2);
+    let n_pools = (max_context + kpool.max(1) - 1) / kpool.max(1);
+    let cache_kp_bytes = n_full_attn_layers
+        .saturating_mul(n_pools)
+        .saturating_mul(idx_head_dim)
+        .saturating_mul(2);
+    // 1x deduplicated shared freqs_cis (rope_dim = 64 -> 64 * 4 B = 256 B/pos).
+    let freqs_cis_bytes = max_context.saturating_add(chunk_pad).saturating_mul(64 * 4);
+    // DFlash-2 fixed 5L sliding window (head_dim=128, n_kv_heads=2, fp16) + int32 cache_pos: O(1) w.r.t. context!
+    let dflash_kv_bytes = 5usize
+        .saturating_mul(2)
+        .saturating_mul(2)
+        .saturating_mul(dflash_kv_window)
+        .saturating_mul(128 * 2)
+        .saturating_add(dflash_kv_window.saturating_mul(4));
+
+    let (kv_in_host, kp_in_host) = match placement {
+        KvPlacement::Vram => (false, false),
+        KvPlacement::HostKpVram => (true, false),
+        KvPlacement::Host => (true, true),
+        KvPlacement::Bundle => {
+            if max_context > 32_768 {
+                (true, false)
+            } else {
+                (false, false)
+            }
+        }
+    };
+
+    let mut vram_bytes = freqs_cis_bytes + dflash_kv_bytes;
+    let mut host_bytes = cache_kg_bytes;
+    if kv_in_host {
+        host_bytes += kv_state_bytes;
+    } else {
+        vram_bytes += kv_state_bytes;
+    }
+    if kp_in_host {
+        host_bytes += cache_kp_bytes;
+    } else {
+        vram_bytes += cache_kp_bytes;
+    }
+
+    // 32K Q8_0 VRAM-KV reference baseline (10L full attn, 2 KV heads, D=256, chunk_pad=1024).
+    let base_32k_vram = (n_full_attn_layers * 2 * n_kv_heads * 32_768 * (head_dim + (head_dim / 32) * 2)
+        + n_full_attn_layers * (32_768 / kpool.max(1)) * idx_head_dim * 2
+        + (32_768 + 1024) * 64 * 4
+        + dflash_kv_bytes) as i64;
+    let delta_vram_vs_32k_vram_bytes = (vram_bytes as i64) - base_32k_vram;
+
+    KvMemoryBudget {
+        max_context,
+        kv_state_bytes,
+        cache_kg_bytes,
+        cache_kp_bytes,
+        freqs_cis_bytes,
+        dflash_kv_bytes,
+        vram_bytes,
+        host_bytes,
+        delta_vram_vs_32k_vram_bytes,
+    }
+}
+
+/// Compute exact FP64-reduced Qwen4 RoPE `(cos, sin)` table of shape `[max_pos, rope_dim]` (`f32`).
+///
+/// Layout matches `tinygrad.llm.model.precompute_freqs_cis` and `amd_qsa_qk_norm_rope_kv`:
+/// row `p` stores `[cos(p * freq_0)..cos(p * freq_{half-1}), sin(p * freq_0)..sin(p * freq_{half-1})]`.
+/// Uses `f64` trig to preserve full precision at `pos = 131_071` (`128K`) and up to `1_048_576` (`1M`).
+pub fn compute_rope_freqs_cis_f32(rope_dim: usize, max_pos: usize, rope_theta: f64) -> Vec<f32> {
+    assert!(rope_dim >= 2 && rope_dim % 2 == 0, "rope_dim must be even and >= 2");
+    let half = rope_dim / 2;
+    let inv_freq: Vec<f64> = (0..half)
+        .map(|i| 1.0f64 / rope_theta.powf((2 * i) as f64 / rope_dim as f64))
+        .collect();
+    let mut out = vec![0.0f32; max_pos.saturating_mul(rope_dim)];
+    for p in 0..max_pos {
+        let pf = p as f64;
+        let row = &mut out[p * rope_dim..(p + 1) * rope_dim];
+        for i in 0..half {
+            let ang = pf * inv_freq[i];
+            let (s, c) = ang.sin_cos();
+            row[i] = c as f32;
+            row[half + i] = s as f32;
+        }
+    }
+    out
+}
+
+/// Extract compiled `(N_phys, P_pools)` context bounds from QSA/indexer kernel names such as:
+/// - `amd_qsa_kv_store_q8_B1_HKV2_TM1024_D256_N131072_f32_o0` -> `(Some(131072), None)`
+/// - `rdna3_qsa_sp_prefill_wmma_kqt8_nosink_B1_H16_HKV2_TM512_D256_N131072_P32768_q8` -> `(Some(131072), Some(32768))`
+/// - `rdna3_idx_score_B1_T4_H4_D128_P32768_kp4_K512_gx128` -> `(None, Some(32768))`
+/// - `rdna3_compact_union_v2_T4_P32768_U2052_tail` -> `(None, Some(32768))`
+/// - `rdna3_qsa_dn_prefill_wmma_kqt8_nosink_..._N131072_P1_q8` -> `(Some(131072), None)` (`P1` is dense sentinel)
+pub fn parse_qsa_kernel_context_bounds(kname: &str) -> Option<(Option<usize>, Option<usize>)> {
+    let is_qsa_or_idx = kname.contains("qsa")
+        || kname.contains("_idx_")
+        || kname.contains("compact_union");
+    if !is_qsa_or_idx {
+        return None;
+    }
+    let mut n_bound: Option<usize> = None;
+    let mut p_bound: Option<usize> = None;
+    for part in kname.split('_') {
+        if let Some(num) = part.strip_prefix('N') {
+            if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+                if let Ok(v) = num.parse::<usize>() {
+                    if v >= 64 {
+                        n_bound = Some(v);
+                    }
+                }
+            }
+        } else if let Some(num) = part.strip_prefix('P') {
+            if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+                if let Ok(v) = num.parse::<usize>() {
+                    // `P1` is the dense-mode dummy sentinel in `rdna3_qsa_dn_prefill_*_P1_*`.
+                    if v >= 16 {
+                        p_bound = Some(v);
+                    }
+                }
+            }
+        }
+    }
+    if n_bound.is_some() || p_bound.is_some() {
+        Some((n_bound, p_bound))
+    } else {
+        None
+    }
+}
+
+/// Verification summary from `check_bundle_context_support`.
+#[derive(Debug, Clone)]
+pub struct BundleContextReport {
+    pub bundle_max_context: usize,
+    pub effective_max_context: usize,
+    pub min_kernel_n_phys: Option<usize>,
+    pub min_kernel_p_pools: Option<usize>,
+    pub n_kv_layers: usize,
+    pub kv_row_bytes: usize,
+    pub kv_slot_capacity_tokens: Option<usize>,
+    pub freqs_capacity_positions: Option<usize>,
+}
+
+/// Verify that an exported AOT bundle's compiled kernels, shared KV/indexer slots, and `freqs_cis`
+/// table can safely serve `requested_ctx` tokens without out-of-bounds memory access or truncated RoPE.
+pub fn check_bundle_context_support(
+    engine_dir: &Path,
+    em: &EngineManifest,
+    requested_ctx: usize,
+) -> Result<BundleContextReport, String> {
+    if requested_ctx < 64 {
+        return Err(format!("--max-context {} is too small (minimum 64)", requested_ctx));
+    }
+    if requested_ctx > QWEN4_NATIVE_MAX_CONTEXT {
+        return Err(format!(
+            "--max-context {} exceeds Qwen4 native max_position_embeddings ({})",
+            requested_ctx, QWEN4_NATIVE_MAX_CONTEXT
+        ));
+    }
+    if requested_ctx > em.max_context {
+        return Err(format!(
+            "--max-context {} exceeds AOT bundle's compiled max_context ({}). \
+             Re-export a 128K bundle with: \
+             QWEN4_KV_Q8=1 python3 qwen4-tg/export_live_qwen4_aot.py --live --exl3-dir <exl3_dir> \
+             --drafter dflash2 --max-context {} --kv-device AMD:0:host:kpvram --chunk-size 1024 --tail-chunk-size 128 --dynamic-k 3,5,7 --out-dir <out_dir>",
+            requested_ctx, em.max_context, requested_ctx
+        ));
+    }
+
+    let kpool = em.qsa_kpool.max(1);
+    let need_pools = (requested_ctx + kpool - 1) / kpool;
+
+    // 1. Validate KV / cache_kg / cache_kp shared slot capacities.
+    let mut n_kv_layers = 0usize;
+    let mut kv_slot_cap: Option<usize> = None;
+    let mut kv_row_bytes = 272usize;
+    for s in &em.shared_slots {
+        if s.name.starts_with("kv_state_") {
+            n_kv_layers += 1;
+            // Qwen4-35B-A3B full-attention has 2 (K,V) * 2 KV heads = 4 planes of `max_context * row_bytes`.
+            let bytes_per_tok = if em.max_context > 0 && s.size_bytes % em.max_context == 0 {
+                let per_tok = s.size_bytes / em.max_context;
+                if per_tok % 4 == 0 {
+                    kv_row_bytes = per_tok / 4;
+                }
+                per_tok
+            } else {
+                4 * 272
+            };
+            let cap = if bytes_per_tok > 0 { s.size_bytes / bytes_per_tok } else { 0 };
+            kv_slot_cap = Some(kv_slot_cap.map_or(cap, |c| c.min(cap)));
+            if cap < requested_ctx {
+                return Err(format!(
+                    "shared slot '{}' size {} B only holds {} tokens < requested --max-context {}",
+                    s.name, s.size_bytes, cap, requested_ctx
+                ));
+            }
+        } else if s.name.starts_with("cache_kg_") && requested_ctx > em.qsa_sparse_threshold {
+            // 1 kv_head * 128 dims * 2 B (fp16) = 256 B/token
+            let cap = s.size_bytes / (128 * 2);
+            if cap < requested_ctx {
+                return Err(format!(
+                    "shared slot '{}' size {} B only holds {} tokens < requested --max-context {}",
+                    s.name, s.size_bytes, cap, requested_ctx
+                ));
+            }
+        } else if s.name.starts_with("cache_kp_") && requested_ctx > em.qsa_sparse_threshold {
+            let cap_pools = s.size_bytes / (128 * 2);
+            if cap_pools < need_pools {
+                return Err(format!(
+                    "shared slot '{}' size {} B only holds {} pools < required {} pools for --max-context {}",
+                    s.name, s.size_bytes, cap_pools, need_pools, requested_ctx
+                ));
+            }
+        }
+    }
+
+    // 2. Scan all sub-graph manifests for compiled QSA N/P bounds and freqs_cis length.
+    let mut dirs: Vec<String> = Vec::new();
+    for opt in [
+        &em.prefill_dir,
+        &em.prefill_sparse_dir,
+        &em.prefill_tail_dir,
+        &em.prefill_tail_sparse_dir,
+        &em.verify_sparse_dir,
+        &em.verify_greedy_dir,
+        &em.verify_greedy_sparse_dir,
+        &em.verify_tree_dir,
+        &em.verify_tree_sparse_dir,
+        &em.verify_tree_t6_dir,
+        &em.verify_tree_sparse_t6_dir,
+        &em.verify_tree_t4_dir,
+        &em.verify_tree_sparse_t4_dir,
+        &em.commit_leaf_dir,
+        &em.commit_leaf_sparse_dir,
+        &em.commit_leaf_t6_dir,
+        &em.commit_leaf_sparse_t6_dir,
+        &em.commit_leaf_t4_dir,
+        &em.commit_leaf_sparse_t4_dir,
+    ] {
+        if let Some(r) = opt {
+            dirs.push(r.clone());
+        }
+    }
+    dirs.push(em.verify_dir.clone());
+    for kb in em.k_bundles.values() {
+        dirs.push(kb.verify_dir.clone());
+        if let Some(ref r) = kb.verify_sparse_dir { dirs.push(r.clone()); }
+        if let Some(ref r) = kb.verify_greedy_dir { dirs.push(r.clone()); }
+        if let Some(ref r) = kb.verify_greedy_sparse_dir { dirs.push(r.clone()); }
+    }
+
+    let mut min_n: Option<usize> = None;
+    let mut min_p: Option<usize> = None;
+    let mut freqs_pos: Option<usize> = None;
+    let mut seen: HashSet<String> = HashSet::new();
+    for rel in dirs {
+        if !seen.insert(rel.clone()) {
+            continue;
+        }
+        let mp = engine_dir.join(&rel).join("manifest.json");
+        if !mp.is_file() {
+            continue;
+        }
+        let m = Manifest::load(&mp)?;
+        for k in &m.kernels {
+            if let Some((nb, pb)) = parse_qsa_kernel_context_bounds(&k.name) {
+                if let Some(n) = nb {
+                    min_n = Some(min_n.map_or(n, |cur| cur.min(n)));
+                    if n < requested_ctx {
+                        return Err(format!(
+                            "graph '{}' kernel '{}' has compiled KV bound N={} < requested --max-context {}",
+                            rel, k.name, n, requested_ctx
+                        ));
+                    }
+                }
+                if let Some(p) = pb {
+                    min_p = Some(min_p.map_or(p, |cur| cur.min(p)));
+                    if p < need_pools {
+                        return Err(format!(
+                            "graph '{}' kernel '{}' has compiled pool bound P={} < required {} pools for --max-context {}",
+                            rel, k.name, p, need_pools, requested_ctx
+                        ));
+                    }
+                }
+            }
+        }
+        // Check RoPE `freqs_cis` table size (stored either via `freqs_cis.bin` file_binding or >=1 MiB `init_file`).
+        for b in &m.buffers {
+            let is_freqs = b
+                .file_binding
+                .as_ref()
+                .map(|fb| fb.path.ends_with("freqs_cis.bin"))
+                .unwrap_or(false)
+                || (b.init_file.is_some() && b.size_bytes >= 1024 * 1024);
+            if is_freqs {
+                let positions = b.size_bytes / (64 * 4);
+                freqs_pos = Some(freqs_pos.map_or(positions, |cur| cur.min(positions)));
+                if positions < requested_ctx {
+                    return Err(format!(
+                        "graph '{}' RoPE freqs_cis buffer (id={}, {} B) only covers {} positions < requested --max-context {}",
+                        rel, b.id, b.size_bytes, positions, requested_ctx
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(BundleContextReport {
+        bundle_max_context: em.max_context,
+        effective_max_context: requested_ctx,
+        min_kernel_n_phys: min_n,
+        min_kernel_p_pools: min_p,
+        n_kv_layers,
+        kv_row_bytes,
+        kv_slot_capacity_tokens: kv_slot_cap,
+        freqs_capacity_positions: freqs_pos,
+    })
+}
+
+/// Summary of runtime KV/indexer placement applied by `apply_kv_placement`.
+#[derive(Debug, Clone)]
+pub struct KvPlacementReport {
+    pub kv_vram_bytes: usize,
+    pub kv_host_bytes: usize,
+    pub kp_vram_bytes: usize,
+    pub kp_host_bytes: usize,
+    pub kg_host_bytes: usize,
+    pub dflash_vram_bytes: usize,
+    pub vram_delta_bytes: i64,
+}
+
+/// Optionally override `host` placement flags on single-GPU (`AMD` / `AMD:0`) `kv_state_*` and
+/// `cache_kp_*` shared slots BEFORE VRAM layout scanning and allocation.
+pub fn apply_kv_placement(
+    em: &mut EngineManifest,
+    placement: KvPlacement,
+) -> Result<KvPlacementReport, String> {
+    let mut vram_before = 0usize;
+    let mut vram_after = 0usize;
+    let mut kv_vram_bytes = 0usize;
+    let mut kv_host_bytes = 0usize;
+    let mut kp_vram_bytes = 0usize;
+    let mut kp_host_bytes = 0usize;
+    let mut kg_host_bytes = 0usize;
+    let mut dflash_vram_bytes = 0usize;
+
+    for s in &mut em.shared_slots {
+        let is_kv = s.name.starts_with("kv_state_");
+        let is_kp = s.name.starts_with("cache_kp_");
+        let is_kg = s.name.starts_with("cache_kg_");
+        let is_df = s.name.starts_with("df_cache_");
+        if !(is_kv || is_kp || is_kg || is_df) {
+            continue;
+        }
+        let is_amd0 = s.device == "AMD" || s.device == "AMD:0" || s.device == "AMD:0:host";
+        if !s.host && is_amd0 {
+            vram_before += s.size_bytes;
+        }
+        if placement != KvPlacement::Bundle && (is_kv || is_kp || is_kg) {
+            if !is_amd0 {
+                return Err(format!(
+                    "--kv-placement {} requires single-GPU AMD:0 KV slots, but '{}' is on '{}'",
+                    placement.as_str(), s.name, s.device
+                ));
+            }
+            let want_host = match (placement, is_kv, is_kp, is_kg) {
+                (KvPlacement::Vram, true, _, _) => false,
+                (KvPlacement::Vram, _, true, _) => false,
+                (KvPlacement::Vram, _, _, true) => true,
+                (KvPlacement::HostKpVram, true, _, _) => true,
+                (KvPlacement::HostKpVram, _, true, _) => false,
+                (KvPlacement::HostKpVram, _, _, true) => true,
+                (KvPlacement::Host, _, _, _) => true,
+                _ => s.host,
+            };
+            s.host = want_host;
+            s.uncached = false;
+            s.cpu_access = true;
+            if s.device == "AMD:0:host" {
+                s.device = "AMD:0".to_string();
+            }
+        }
+        if !s.host && is_amd0 {
+            vram_after += s.size_bytes;
+        }
+        if is_kv {
+            if s.host { kv_host_bytes += s.size_bytes; } else { kv_vram_bytes += s.size_bytes; }
+        } else if is_kp {
+            if s.host { kp_host_bytes += s.size_bytes; } else { kp_vram_bytes += s.size_bytes; }
+        } else if is_kg {
+            kg_host_bytes += s.size_bytes;
+        } else if is_df && !s.host {
+            dflash_vram_bytes += s.size_bytes;
+        }
+    }
+
+    match placement {
+        KvPlacement::Bundle => {}
+        KvPlacement::Vram => em.kv_device = "AMD:0".to_string(),
+        KvPlacement::HostKpVram => em.kv_device = "AMD:0:host:kpvram".to_string(),
+        KvPlacement::Host => em.kv_device = "AMD:0:host".to_string(),
+    }
+
+    Ok(KvPlacementReport {
+        kv_vram_bytes,
+        kv_host_bytes,
+        kp_vram_bytes,
+        kp_host_bytes,
+        kg_host_bytes,
+        dflash_vram_bytes,
+        vram_delta_bytes: (vram_after as i64) - (vram_before as i64),
+    })
+}
+
 impl Qwen4RustEngine {
     /// Open a complete exported Qwen4 engine bundle (`engine.json` + sub-graphs) + GGUF shards
     /// with default 256 MiB 4-way PLE RAM cache.
@@ -2084,8 +2610,71 @@ impl Qwen4RustEngine {
         vram_extra_mb: usize,
         gtt_2hop: bool,
     ) -> Result<Self, String> {
+        Self::open_with_engine_options(
+            engine_dir,
+            gguf_path,
+            EngineOpenOptions {
+                ple_cache_mb,
+                vram_extra_mb,
+                gtt_2hop,
+                max_context: None,
+                kv_placement: KvPlacement::Bundle,
+            },
+        )
+    }
+
+    /// Open a complete exported Qwen4 engine bundle with full options including `--max-context`
+    /// bounds validation/clamping and runtime `--kv-placement` (`bundle|vram|host-kpvram|host`).
+    pub fn open_with_engine_options(
+        engine_dir: &Path,
+        gguf_path: &Path,
+        opts: EngineOpenOptions,
+    ) -> Result<Self, String> {
         let t0 = Instant::now();
+        let ple_cache_mb = opts.ple_cache_mb;
+        let vram_extra_mb = opts.vram_extra_mb;
+        let gtt_2hop = opts.gtt_2hop;
         let mut em = EngineManifest::load(&engine_dir.join("engine.json"))?;
+        if let Some(req_ctx) = opts.max_context {
+            let ctx_rep = check_bundle_context_support(engine_dir, &em, req_ctx)?;
+            em.max_context = ctx_rep.effective_max_context;
+            eprintln!(
+                "[qwen4-rs engine] Context guard OK (--max-context {} / bundle {}): kernel N={:?} P={:?}, kv_layers={} ({}B/row), freqs_pos={:?}",
+                em.max_context,
+                ctx_rep.bundle_max_context,
+                ctx_rep.min_kernel_n_phys,
+                ctx_rep.min_kernel_p_pools,
+                ctx_rep.n_kv_layers,
+                ctx_rep.kv_row_bytes,
+                ctx_rep.freqs_capacity_positions,
+            );
+        } else if em.max_context > 32_768 {
+            let ctx_rep = check_bundle_context_support(engine_dir, &em, em.max_context)?;
+            eprintln!(
+                "[qwen4-rs engine] Long-context bundle verified (ctx={}): kernel N={:?} P={:?}, kv_layers={} ({}B/row), freqs_pos={:?}",
+                em.max_context,
+                ctx_rep.min_kernel_n_phys,
+                ctx_rep.min_kernel_p_pools,
+                ctx_rep.n_kv_layers,
+                ctx_rep.kv_row_bytes,
+                ctx_rep.freqs_capacity_positions,
+            );
+        }
+        let kv_rep = apply_kv_placement(&mut em, opts.kv_placement)?;
+        if opts.kv_placement != KvPlacement::Bundle || em.max_context > 32_768 {
+            eprintln!(
+                "[qwen4-rs engine] KV layout (mode={}, kv_device={}): kv={:.1}MiB VRAM / {:.1}MiB host, kp={:.1}MiB VRAM / {:.1}MiB host, kg={:.1}MiB host, df_kv={:.2}MiB VRAM (VRAM delta={:+.1} MiB)",
+                opts.kv_placement.as_str(),
+                em.kv_device,
+                kv_rep.kv_vram_bytes as f64 / 1048576.0,
+                kv_rep.kv_host_bytes as f64 / 1048576.0,
+                kv_rep.kp_vram_bytes as f64 / 1048576.0,
+                kv_rep.kp_host_bytes as f64 / 1048576.0,
+                kv_rep.kg_host_bytes as f64 / 1048576.0,
+                kv_rep.dflash_vram_bytes as f64 / 1048576.0,
+                kv_rep.vram_delta_bytes as f64 / 1048576.0,
+            );
+        }
         if vram_extra_mb > 0 {
             let plan = expand_moe_banks_vram(&mut em, vram_extra_mb)?;
             check_dynamic_vram_moe_support(engine_dir, &em, plan.max_vram_slots)?;
@@ -2276,7 +2865,11 @@ impl Qwen4RustEngine {
                 }
             };
             let is_moe_bank = bspec.kind.starts_with("moe_vram_bank") || bspec.kind.starts_with("moe_ram_bank");
-            if kbuf.cpu_ptr.is_some() && !is_moe_bank {
+            // Fresh anonymous mmap (`HostUserptr`) for large KV/indexer slots is guaranteed zero-initialized
+            // by POSIX; skipping redundant CPU `fill(0)` saves ~300ms cold-boot on 1.68 GiB host KV at 128K!
+            let is_zero_anon_kv = kind == AllocKind::HostUserptr
+                && (bspec.key.starts_with("kv_state_") || bspec.key.starts_with("cache_kg_"));
+            if kbuf.cpu_ptr.is_some() && !is_moe_bank && !is_zero_anon_kv {
                 if bspec.key.starts_with("moe_prefill_log") || bspec.key.starts_with("moe_route_log") {
                     kbuf.slice_mut()?.fill(0xFF); // -1i32 sentinel!
                 } else {
@@ -3954,7 +4547,7 @@ impl Qwen4RustEngine {
         }
     }
 
-    /// Full 40-Layer Zero-Python DFlash-2 (`32K` ctx, dense+sparse QSA, dynamic `K in {3, 5}`,
+    /// Full 40-Layer Zero-Python DFlash-2 (`32K`/`128K` ctx, dense+sparse QSA, dynamic `K in {3, 5, 7}`,
     /// exact multi-turn prefix reuse, lossless block verification, live MoE ReBAR+SDMA6 swaps).
     fn generate_dflash2_streaming<F>(
         &mut self,
@@ -3967,7 +4560,7 @@ impl Qwen4RustEngine {
     where
         F: FnMut(&[u32], &Qwen4Tokenizer) -> bool,
     {
-        let timeout = Duration::from_secs(30);
+        let timeout = Duration::from_secs(if self.em.max_context > 32_768 { 60 } else { 30 });
         let prompt_len = prompt_ids.len();
         if prompt_len >= self.em.max_context {
             return Err(format!(
@@ -6195,6 +6788,18 @@ pub fn inspect_engine_bundle(engine_dir: &Path) -> Result<(), String> {
         em.prefill_dir.as_deref().unwrap_or("none"),
     );
 
+    if let Ok(ctx_rep) = check_bundle_context_support(engine_dir, &em, em.max_context) {
+        println!(
+            "[inspect-engine] Context guard: ctx={} kernel(N={:?}, P={:?}) kv_layers={} ({}B/row, cap={:?}) freqs_pos={:?}",
+            ctx_rep.effective_max_context,
+            ctx_rep.min_kernel_n_phys,
+            ctx_rep.min_kernel_p_pools,
+            ctx_rep.n_kv_layers,
+            ctx_rep.kv_row_bytes,
+            ctx_rep.kv_slot_capacity_tokens,
+            ctx_rep.freqs_capacity_positions,
+        );
+    }
     let mut graphs: Vec<(String, String)> = Vec::new();
     let mut seen_dirs: HashSet<String> = HashSet::new();
     let mut push_g = |label: String, rel: &str| {
@@ -7375,6 +7980,479 @@ mod tests {
             }
             assert!(checked > 0);
             eprintln!("[MOE-OVERLAP HAZARD PROOF OK] {}: verified {} non-verify graphs touch ZERO moe_* slots!", bdir_str, checked);
+        }
+    }
+
+    #[test]
+    fn test_128k_kv_memory_budget_and_placement_vram_delta() {
+        let mib = 1024 * 1024usize;
+        // 32K Q8_0 VRAM-KV baseline (current live no-plastic config):
+        //   kv_state = 10 * 2 * 2 * 32768 * 272 = 340.00 MiB VRAM
+        //   cache_kp = 10 * 8192 * 128 * 2      =  20.00 MiB VRAM
+        //   cache_kg = 10 * 32768 * 128 * 2     =  80.00 MiB host
+        //   freqs    = (32768 + 1024) * 256     =   8.25 MiB VRAM
+        //   df_kv    = 5 * 2 * 2 * 2048 * 256 + 8192 = 10.0078 MiB VRAM
+        let b32_vram = compute_kv_memory_budget(32_768, 10, 2, 256, true, 4, 128, 1024, 2048, KvPlacement::Vram);
+        assert_eq!(b32_vram.kv_state_bytes, 340 * mib);
+        assert_eq!(b32_vram.cache_kp_bytes, 20 * mib);
+        assert_eq!(b32_vram.cache_kg_bytes, 80 * mib);
+        assert_eq!(b32_vram.freqs_cis_bytes, 33_792 * 256);
+        assert_eq!(b32_vram.dflash_kv_bytes, 10 * mib + 8192);
+        assert_eq!(b32_vram.delta_vram_vs_32k_vram_bytes, 0);
+
+        // 128K Q8_0 with HostKpVram:
+        //   kv_state = 1,360.00 MiB host (saves 1,200 MiB vs 2,560 MiB FP16!)
+        //   cache_kg =   320.00 MiB host
+        //   cache_kp =    80.00 MiB VRAM (0.31 ms/rnd vs 6.0 ms/rnd on host!)
+        //   freqs    =    32.25 MiB VRAM
+        //   df_kv    =    10.01 MiB VRAM (O(1) sliding window!)
+        //   Net VRAM vs 32K VRAM-KV = (80 + 32.25) - (340 + 20 + 8.25) = -256.00 MiB (+192 MORE hot MoE experts!)
+        let b128_opt = compute_kv_memory_budget(CONTEXT_128K, 10, 2, 256, true, 4, 128, 1024, 2048, KvPlacement::HostKpVram);
+        assert_eq!(b128_opt.kv_state_bytes, 1360 * mib);
+        assert_eq!(b128_opt.cache_kg_bytes, 320 * mib);
+        assert_eq!(b128_opt.cache_kp_bytes, 80 * mib);
+        assert_eq!(b128_opt.freqs_cis_bytes, (131_072 + 1024) * 256);
+        assert_eq!(b128_opt.dflash_kv_bytes, b32_vram.dflash_kv_bytes);
+        assert_eq!(b128_opt.host_bytes, 1680 * mib);
+        assert_eq!(b128_opt.delta_vram_vs_32k_vram_bytes, -(256 * mib as i64));
+
+        // Compare FP16 128K KV (2,560 MiB) vs Q8_0 128K KV (1,360 MiB) -> 1,200 MiB saved!
+        let b128_fp16 = compute_kv_memory_budget(CONTEXT_128K, 10, 2, 256, false, 4, 128, 1024, 2048, KvPlacement::HostKpVram);
+        assert_eq!(b128_fp16.kv_state_bytes, 2560 * mib);
+        assert_eq!(b128_fp16.kv_state_bytes - b128_opt.kv_state_bytes, 1200 * mib);
+
+        // 128K VRAM-KV would cost +1,104 MiB VRAM vs 32K VRAM-KV (would evict ~830 MoE experts on 8GB RX 7600S!)
+        let b128_vram = compute_kv_memory_budget(CONTEXT_128K, 10, 2, 256, true, 4, 128, 1024, 2048, KvPlacement::Vram);
+        assert_eq!(b128_vram.delta_vram_vs_32k_vram_bytes, 1104 * mib as i64);
+    }
+
+    #[test]
+    fn test_128k_rope_freqs_precision_and_orthogonality() {
+        // Trunk Qwen4-35B-A3B: rope_dim=64 (partial_rotary_factor=0.25 * head_dim=256), rope_theta=10_000_000.
+        let rope_dim = 64usize;
+        let max_pos = CONTEXT_128K + 1024;
+        let theta = 10_000_000.0f64;
+        let freqs = compute_rope_freqs_cis_f32(rope_dim, max_pos, theta);
+        assert_eq!(freqs.len(), max_pos * rope_dim);
+        let half = rope_dim / 2;
+
+        // Check exact orthogonality (cos^2 + sin^2 == 1) and FP64 accuracy across 0..128K+1023.
+        for &p in &[0usize, 1, 2047, 2048, 32_767, 32_768, 65_535, 65_536, 131_071, 132_095] {
+            let row = &freqs[p * rope_dim..(p + 1) * rope_dim];
+            for i in 0..half {
+                let c = row[i] as f64;
+                let s = row[half + i] as f64;
+                assert!(c.is_finite() && s.is_finite(), "non-finite RoPE at pos={} dim={}", p, i);
+                let norm_err = (c * c + s * s - 1.0).abs();
+                assert!(norm_err < 1e-6, "norm err {} at pos={} dim={}", norm_err, p, i);
+
+                let inv_f = 1.0f64 / theta.powf((2 * i) as f64 / rope_dim as f64);
+                let (exp_s, exp_c) = ((p as f64) * inv_f).sin_cos();
+                assert!((c - exp_c).abs() < 1e-6, "cos err at pos={} dim={}", p, i);
+                assert!((s - exp_s).abs() < 1e-6, "sin err at pos={} dim={}", p, i);
+            }
+        }
+
+        // Verify RoPE relative-position rotation property at 128K: R(p2)^T R(p1) == R(p1 - p2)!
+        let p1 = 131_071usize;
+        let p2 = 130_000usize;
+        let delta = p1 - p2;
+        for i in 0..half {
+            let c1 = freqs[p1 * rope_dim + i] as f64;
+            let s1 = freqs[p1 * rope_dim + half + i] as f64;
+            let c2 = freqs[p2 * rope_dim + i] as f64;
+            let s2 = freqs[p2 * rope_dim + half + i] as f64;
+            let cd = freqs[delta * rope_dim + i] as f64;
+            let sd = freqs[delta * rope_dim + half + i] as f64;
+            assert!(((c1 * c2 + s1 * s2) - cd).abs() < 1e-5);
+            assert!(((s1 * c2 - c1 * s2) - sd).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn test_128k_bundle_context_guard_and_kernel_bounds() {
+        // 1. Kernel name parser checks across all QSA / indexer / compact_union / tree kernel names.
+        assert_eq!(
+            parse_qsa_kernel_context_bounds("amd_qsa_kv_store_q8_B1_HKV2_TM1024_D256_N131072_f32_o0"),
+            Some((Some(131_072), None))
+        );
+        assert_eq!(
+            parse_qsa_kernel_context_bounds("rdna3_qsa_sp_prefill_wmma_kqt8_nosink_B1_H16_HKV2_TM512_D256_N131072_P32768_q8"),
+            Some((Some(131_072), Some(32_768)))
+        );
+        assert_eq!(
+            parse_qsa_kernel_context_bounds("rdna3_qsa_dn_prefill_wmma_kqt8_nosink_B1_H16_HKV2_TM1024_D256_N131072_P1_q8"),
+            Some((Some(131_072), None))
+        );
+        assert_eq!(
+            parse_qsa_kernel_context_bounds("rdna3_idx_score_B1_T4_H4_D128_P32768_kp4_K512_gx128"),
+            Some((None, Some(32_768)))
+        );
+        assert_eq!(
+            parse_qsa_kernel_context_bounds("rdna3_compact_union_v2_T4_P32768_U2052_tail"),
+            Some((None, Some(32_768)))
+        );
+        assert_eq!(parse_qsa_kernel_context_bounds("rdna3_exl3_moe_gu32_t4_k3p5_f32p_s8192_y16_zdn_pk_if32"), None);
+
+        // 2. Build synthetic 128K bundle manifests and verify check_bundle_context_support.
+        let tmp = std::env::temp_dir().join(format!("qwen4_rs_ctx128k_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        for sub in ["prefill", "prefill_sparse", "verify", "verify_sparse", "draft"] {
+            std::fs::create_dir_all(tmp.join(sub)).unwrap();
+        }
+        let mk_sub_manifest = |knames: &[&str], freqs_bytes: usize, use_file_binding: bool| -> String {
+            let ks: Vec<String> = knames
+                .iter()
+                .enumerate()
+                .map(|(i, kn)| format!(
+                    r#"{{"sha256":"{:064x}","name":"{}","arch":"gfx1102","elf_file":"kernels/k{}.hsaco","elf_size":4096,"image_size":4096,"rodata_offset":0,"entry_point_offset":0,"kernarg_size":64,"lds_size":0,"private_size":0,"rsrc1":0,"rsrc2":0,"rsrc3":0,"wave32":true,"enable_dispatch_ptr":0,"enable_private_segment_sgpr":0}}"#,
+                    i + 1, kn, i
+                ))
+                .collect();
+            let fb = if use_file_binding {
+                format!(
+                    r#"{{"id":0,"kind":"held","slot":0,"device":"AMD:0","size_bytes":{},"numel":{},"dtype":"f32","host":false,"uncached":false,"cpu_access":true,"role":"file:freqs_cis_3","file_binding":{{"path":"freqs_cis.bin","offset":0,"nbytes":{}}}}}"#,
+                    freqs_bytes, freqs_bytes / 4, freqs_bytes
+                )
+            } else {
+                format!(
+                    r#"{{"id":0,"kind":"held","slot":0,"device":"AMD:0","size_bytes":{},"numel":{},"dtype":"f32","host":false,"uncached":false,"cpu_access":true,"role":"const_init:0","init_file":"init_data/buf_0.bin"}}"#,
+                    freqs_bytes, freqs_bytes / 4
+                )
+            };
+            format!(
+                r#"{{"format_version":1,"name":"sub","devices":["AMD:0"],"queues":[],"num_signal_slots":2,"completion_signals":[],"var_defaults":{{}},"output_buf_ids":[],"buffers":[{}],"kernels":[{}],"ops":[]}}"#,
+                fb, ks.join(",")
+            )
+        };
+        let freqs_128k_b = (CONTEXT_128K + 1024) * 64 * 4;
+        std::fs::write(
+            tmp.join("prefill/manifest.json"),
+            mk_sub_manifest(&[
+                "amd_qsa_kv_store_q8_B1_HKV2_TM1024_D256_N131072_f32_o0",
+                "rdna3_qsa_dn_prefill_wmma_kqt8_nosink_B1_H16_HKV2_TM1024_D256_N131072_P1_q8",
+            ], freqs_128k_b, true),
+        ).unwrap();
+        std::fs::write(
+            tmp.join("prefill_sparse/manifest.json"),
+            mk_sub_manifest(&[
+                "rdna3_idx_score_wmma_B1_T512_H4_D128_P32768_kp4_K512_gx8_dynT",
+                "rdna3_idx_topk_B1_T512_P32768_kp4_K512_dynT",
+                "rdna3_qsa_sp_prefill_wmma_kqt8_nosink_B1_H16_HKV2_TM512_D256_N131072_P32768_q8",
+            ], freqs_128k_b, true),
+        ).unwrap();
+        std::fs::write(
+            tmp.join("verify/manifest.json"),
+            mk_sub_manifest(&[
+                "amd_qsa_qk_norm_rope_kv_H16_HKV2_Tq4_T4_D256_N131072_F64_g1_i0_u00_o0_q8",
+                "amd_qsa_idx_prep_H0_Tq0_T4_D128_P32768_kp4_F64_q0_i0_u00_o0",
+                "rdna3_qsa_fd_part_dense_B1_H16_HKV2_T4_D256_N131072_U1_C56_q8",
+            ], freqs_128k_b, true),
+        ).unwrap();
+        std::fs::write(
+            tmp.join("verify_sparse/manifest.json"),
+            mk_sub_manifest(&[
+                "amd_qsa_idx_prep_H4_Tq4_T4_D128_P32768_kp4_F64_q1_i0_u00_o0",
+                "rdna3_idx_score_B1_T4_H4_D128_P32768_kp4_K512_gx128",
+                "rdna3_idx_topk_B1_T4_P32768_kp4_K512",
+                "rdna3_compact_union_v2_T4_P32768_U2052_tail",
+                "rdna3_qsa_fd_part_sparse_B1_H16_HKV2_T4_D256_N131072_U2052_C56_q8",
+            ], freqs_128k_b, true),
+        ).unwrap();
+        let eng_json = format!(
+            r#"{{
+                "format_version": 1,
+                "name": "test_128k",
+                "drafter": "dflash2",
+                "dim": 2048,
+                "n_layers": 40,
+                "n_experts": 256,
+                "k_active": 8,
+                "n_draft": 3,
+                "vocab_size": 248320,
+                "max_context": {},
+                "kv_device": "AMD:0:host:kpvram",
+                "chunk_size": 1024,
+                "sparse_chunk_size": 512,
+                "tail_chunk_size": 128,
+                "qsa_sparse_threshold": 2048,
+                "qsa_kpool": 4,
+                "dflash_kv_window": 2048,
+                "prefill_dir": "prefill",
+                "prefill_sparse_dir": "prefill_sparse",
+                "draft_dir": "draft",
+                "verify_dir": "verify",
+                "verify_sparse_dir": "verify_sparse",
+                "shared_slots": [
+                    {{"name": "kv_state_3", "kind": "kv_state", "device": "AMD:0", "size_bytes": {}, "host": true, "uncached": false, "cpu_access": true}},
+                    {{"name": "cache_kg_3", "kind": "cache_kg", "device": "AMD:0", "size_bytes": {}, "host": true, "uncached": false, "cpu_access": true}},
+                    {{"name": "cache_kp_3", "kind": "cache_kp", "device": "AMD:0", "size_bytes": {}, "host": false, "uncached": false, "cpu_access": true}},
+                    {{"name": "df_cache_k_0", "kind": "dflash_kv", "device": "AMD:0", "size_bytes": 1048576, "host": false, "uncached": false, "cpu_access": true}}
+                ]
+            }}"#,
+            CONTEXT_128K,
+            2 * 2 * CONTEXT_128K * 272,
+            CONTEXT_128K * 128 * 2,
+            (CONTEXT_128K / 4) * 128 * 2,
+        );
+        std::fs::write(tmp.join("engine.json"), eng_json).unwrap();
+        let em = EngineManifest::load(&tmp.join("engine.json")).unwrap();
+
+        // Full 128K passes cleanly!
+        let rep = check_bundle_context_support(&tmp, &em, CONTEXT_128K).unwrap();
+        assert_eq!(rep.effective_max_context, CONTEXT_128K);
+        assert_eq!(rep.min_kernel_n_phys, Some(CONTEXT_128K));
+        assert_eq!(rep.min_kernel_p_pools, Some(32_768));
+        assert_eq!(rep.kv_row_bytes, 272);
+        assert_eq!(rep.freqs_capacity_positions, Some(CONTEXT_128K + 1024));
+
+        // Clamping 128K bundle down to 64K also passes cleanly!
+        let rep64 = check_bundle_context_support(&tmp, &em, 65_536).unwrap();
+        assert_eq!(rep64.effective_max_context, 65_536);
+
+        // Requesting > bundle max_context (256K) is rejected with actionable error!
+        let err_hi = check_bundle_context_support(&tmp, &em, 262_144).unwrap_err();
+        assert!(err_hi.contains("exceeds AOT bundle's compiled max_context"), "unexpected err: {}", err_hi);
+
+        // Truncating freqs_cis to 32K is caught even if engine.json claims 128K!
+        std::fs::write(
+            tmp.join("verify/manifest.json"),
+            mk_sub_manifest(&["amd_qsa_qk_norm_rope_kv_H16_HKV2_Tq4_T4_D256_N131072_F64_g1_i0_u00_o0_q8"], (32_768 + 1024) * 256, false),
+        ).unwrap();
+        let err_freqs = check_bundle_context_support(&tmp, &em, CONTEXT_128K).unwrap_err();
+        assert!(err_freqs.contains("freqs_cis"), "unexpected err: {}", err_freqs);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_128k_apply_kv_placement_and_scratch_aliasing() {
+        let mib = 1024 * 1024usize;
+        let mut slots = Vec::new();
+        // 10 QSA layers at 128K (initially marked VRAM to test runtime override -> HostKpVram!)
+        for l in [3usize, 7, 11, 15, 19, 23, 27, 31, 35, 39] {
+            slots.push(SharedSlotSpec {
+                name: format!("kv_state_{}", l),
+                kind: "kv_state".to_string(),
+                device: "AMD:0".to_string(),
+                size_bytes: 136 * mib,
+                host: false,
+                uncached: false,
+                cpu_access: true,
+            });
+            slots.push(SharedSlotSpec {
+                name: format!("cache_kp_{}", l),
+                kind: "cache_kp".to_string(),
+                device: "AMD:0".to_string(),
+                size_bytes: 8 * mib,
+                host: false,
+                uncached: false,
+                cpu_access: true,
+            });
+            slots.push(SharedSlotSpec {
+                name: format!("cache_kg_{}", l),
+                kind: "cache_kg".to_string(),
+                device: "AMD:0".to_string(),
+                size_bytes: 32 * mib,
+                host: true,
+                uncached: false,
+                cpu_access: true,
+            });
+        }
+        // DFlash-2 constant 10 MiB sliding-window KV + 30 GDN rollback slots (60 MiB)
+        for l in 0..5usize {
+            slots.push(SharedSlotSpec {
+                name: format!("df_cache_k_{}", l),
+                kind: "dflash_kv".to_string(),
+                device: "AMD:0".to_string(),
+                size_bytes: mib,
+                host: false,
+                uncached: false,
+                cpu_access: true,
+            });
+            slots.push(SharedSlotSpec {
+                name: format!("df_cache_v_{}", l),
+                kind: "dflash_kv".to_string(),
+                device: "AMD:0".to_string(),
+                size_bytes: mib,
+                host: false,
+                uncached: false,
+                cpu_access: true,
+            });
+        }
+        for l in 0..30usize {
+            slots.push(SharedSlotSpec {
+                name: format!("gdn_rb_saved_S_{}", l),
+                kind: "gdn_rollback".to_string(),
+                device: "AMD:0".to_string(),
+                size_bytes: 2 * mib,
+                host: false,
+                uncached: false,
+                cpu_access: false,
+            });
+        }
+
+        let mut em = EngineManifest {
+            name: "test_128k".to_string(),
+            drafter: "dflash2".to_string(),
+            dim: 2048,
+            n_layers: 40,
+            n_experts: 256,
+            k_active: 8,
+            n_draft: 3,
+            vocab_size: 248_320,
+            max_context: CONTEXT_128K,
+            kv_device: "AMD:0".to_string(),
+            chunk_size: 1024,
+            sparse_chunk_size: 512,
+            tail_chunk_size: 128,
+            qsa_sparse_threshold: 2048,
+            qsa_kpool: 4,
+            dynamic_k_choices: vec![3, 5, 7],
+            dynamic_k_thresh: 0.35,
+            dflash_kv_window: 2048,
+            selector_top_k: 16,
+            compact_m: 32,
+            prefill_dir: Some("prefill".to_string()),
+            prefill_sparse_dir: Some("prefill_sparse".to_string()),
+            prefill_tail_dir: None,
+            prefill_tail_sparse_dir: None,
+            project_last_dir: None,
+            commit_prefill_dir: None,
+            commit_prefill_sparse_dir: None,
+            commit_prefill_tail_dir: None,
+            commit_decode_dir: None,
+            tree_verify_t: 0,
+            draft_tree_dir: None,
+            verify_tree_dir: None,
+            verify_tree_sparse_dir: None,
+            commit_leaf_dir: None,
+            commit_leaf_sparse_dir: None,
+            commit_decode_tree_dir: None,
+            tree_verify_t6: 0,
+            draft_tree_t6_dir: None,
+            verify_tree_t6_dir: None,
+            verify_tree_sparse_t6_dir: None,
+            commit_leaf_t6_dir: None,
+            commit_leaf_sparse_t6_dir: None,
+            commit_decode_tree_t6_dir: None,
+            tree_verify_t4: 0,
+            draft_tree_t4_dir: None,
+            verify_tree_t4_dir: None,
+            verify_tree_sparse_t4_dir: None,
+            commit_leaf_t4_dir: None,
+            commit_leaf_sparse_t4_dir: None,
+            commit_decode_tree_t4_dir: None,
+            draft_dir: "draft".to_string(),
+            draft_dirs: HashMap::new(),
+            draft_greedy_dir: None,
+            verify_dir: "verify".to_string(),
+            verify_sparse_dir: Some("verify_sparse".to_string()),
+            verify_greedy_dir: None,
+            verify_greedy_sparse_dir: None,
+            rewind_dirs: HashMap::new(),
+            k_bundles: HashMap::new(),
+            shared_slots: slots,
+            moe_banks: Vec::new(),
+            ple: None,
+            weight_format: Some("exl3_safetensors".to_string()),
+            exl3_dir: None,
+            embed_key: None,
+        };
+
+        // Apply HostKpVram: frees all 1,360 MiB of kv_state VRAM while keeping 80 MiB cache_kp + 10 MiB df_kv in VRAM!
+        let rep = apply_kv_placement(&mut em, KvPlacement::HostKpVram).unwrap();
+        assert_eq!(em.kv_device, "AMD:0:host:kpvram");
+        assert_eq!(rep.kv_vram_bytes, 0);
+        assert_eq!(rep.kv_host_bytes, 1360 * mib);
+        assert_eq!(rep.kp_vram_bytes, 80 * mib);
+        assert_eq!(rep.kp_host_bytes, 0);
+        assert_eq!(rep.kg_host_bytes, 320 * mib);
+        assert_eq!(rep.dflash_vram_bytes, 10 * mib);
+        assert_eq!(rep.vram_delta_bytes, -(1360 * mib as i64));
+
+        // Verify rollback-into-scratch aliasing still reclaims 100% of 60 MiB gdn_rb_saved_S inside a 180 MiB 128K scratch arena!
+        let alias = plan_shared_slot_aliasing_with_scratch(&em.shared_slots, 180 * mib, 12 * mib, false);
+        assert_eq!(alias.rb_scratch_reclaimed_bytes, 60 * mib);
+        // Only 80 MiB cache_kp + 10 MiB df_kv remain as dedicated VRAM shared slots!
+        assert_eq!(alias.pooled_vram_bytes, 90 * mib);
+    }
+
+    #[test]
+    fn test_128k_prefill_chunking_qsa_and_dflash_sliding_window_bounds() {
+        let max_ctx = CONTEXT_128K;
+        let dense_chunk = 1024usize;
+        let sparse_chunk = 512usize;
+        let tail_chunk = 128usize;
+        let qsa_thresh = 2048usize;
+        let dflash_win = 2048usize;
+
+        // Walk a full 131,071-token prompt (1 token short of 128K) end-to-end.
+        let prompt_len = max_ctx - 1;
+        let mut p = 0usize;
+        let mut dense_chunks = 0usize;
+        let mut sparse_chunks = 0usize;
+        let mut tail_chunks = 0usize;
+        let mut dflash_commits = 0usize;
+        let kv_keep_from = prompt_len.saturating_sub(dflash_win);
+        assert_eq!(kv_keep_from, 129_023);
+
+        while p < prompt_len {
+            let (use_sparse, use_tail, n) = choose_prefill_chunk(
+                p, prompt_len, dense_chunk, sparse_chunk, qsa_thresh, true, tail_chunk, true, true,
+            );
+            assert!(n >= 1);
+            if p < qsa_thresh {
+                assert!(!use_sparse);
+                assert!(p + n <= qsa_thresh);
+                dense_chunks += 1;
+            } else {
+                assert!(use_sparse);
+                assert!(n <= sparse_chunk);
+                sparse_chunks += 1;
+            }
+            if use_tail {
+                assert!(n <= tail_chunk);
+                tail_chunks += 1;
+            }
+            let end = p + n;
+            if end > kv_keep_from {
+                // DFlash-2 sliding-window commit only touches the final ~2048 tokens!
+                dflash_commits += 1;
+                let ring_slot = p % dflash_win;
+                assert!(ring_slot < dflash_win);
+                assert!(p < QWEN4_NATIVE_MAX_CONTEXT);
+            }
+            p = end;
+        }
+        assert_eq!(p, prompt_len);
+        assert_eq!(dense_chunks, 2); // [0..1024], [1024..2048]
+        assert_eq!(tail_chunks, 0);  // 129,023 = 251*512 + 511 (remainder 511 > 128 -> full sparse chunk)
+        assert_eq!(sparse_chunks, 252);
+        // Only the last ~5 chunks commit to DFlash-2 (first ~250 chunks skip commit_prefill completely!)
+        assert!(dflash_commits <= 6, "expected <=6 dflash commits at 128K, got {}", dflash_commits);
+
+        // Also verify fast tail sparse chunk triggers cleanly near 128K (e.g. 2048 + 251*512 + 120 = 130,680).
+        let tail_prompt = 2048 + 251 * 512 + 120;
+        let last_chunk = choose_prefill_chunk(
+            2048 + 251 * 512, tail_prompt, dense_chunk, sparse_chunk, qsa_thresh, true, tail_chunk, true, true,
+        );
+        assert_eq!(last_chunk, (true, true, 120));
+
+        // Verify decode K clamping right up to the 128K boundary (pos = 131060..131071).
+        let k_choices = [3usize, 5, 7];
+        for (pos_u, want_max_k) in [
+            (131_060usize, 7usize),
+            (131_064, 7),
+            (131_065, 5), // ctx_rem = 7 -> max_allowed = 6 -> clamp to K=5
+            (131_066, 5), // ctx_rem = 6 -> max_allowed = 5 -> K=5
+            (131_067, 3), // ctx_rem = 5 -> max_allowed = 4 -> clamp to K=3
+            (131_068, 3), // ctx_rem = 4 -> max_allowed = 3 -> K=3
+        ] {
+            let max_allowed = max_ctx.saturating_sub(pos_u).saturating_sub(1).min(7).max(3);
+            let chosen = choose_next_draft_k(&k_choices, 1, 7, max_allowed);
+            assert_eq!(chosen, want_max_k, "pos={}", pos_u);
+            assert!(pos_u + chosen < max_ctx);
         }
     }
 

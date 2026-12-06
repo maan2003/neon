@@ -796,21 +796,23 @@ def compute_exl3_auto_vram_budget_mb(
   vram_total_mb: float | None = None,
 ) -> float:
   """Compute safe AMD:0 VRAM budget for Qwen4-35B-A3B EXL3 (`3.65bpw_h5_ng8`, ~1,926 MiB static dense+HC)."""
-  from exclusive_moe_cache import detect_discrete_vram_mb, resolve_kv_device
+  from exclusive_moe_cache import detect_discrete_vram_mb, resolve_kv_device, resolve_kv_kp_vram
 
   vtot = detect_discrete_vram_mb() if vram_total_mb is None else float(vram_total_mb)
   # Dense EXL3 (1,489 MiB) + HC Q8_0 (347 MiB) + other dense F16/F32 (90 MiB) = 1,926 MiB
   static_mb = 1926.0 + float(dflash_vram_mb)
   kv_dev, kv_host, _ = resolve_kv_device(kv_device, max_context, ram_device)
+  kp_vram = resolve_kv_kp_vram(kv_device, max_context)
   kv_offloaded = kv_host or (kv_dev.upper() != "AMD:0")
   if kv_offloaded:
     kv_mb = 0.0
-    kp_mb = 0.0
+    kp_mb = (10 * (max_context // 4) * 128 * 2 / 1048576.0) if (kp_vram and kv_dev.upper() == "AMD:0" and max_context > 2048) else 0.0
   else:
     kv_row_b = 272 if kv_q8 else 512
     kv_mb = 10 * 2 * 2 * max_context * kv_row_b / 1048576.0
     kp_mb = (10 * (max_context // 4) * 128 * 2 / 1048576.0) if max_context > 2048 else 0.0
-  freqs_mb = (max_context + 32) * 32 * 4 * 4 / 1048576.0
+  # 1x shared freqs_cis (rope_dim=64 -> 256 B/pos: 8.25 MiB @ 32K, 32.25 MiB @ 128K)
+  freqs_mb = (max_context + max(int(chunk_size), 32)) * 64 * 4 / 1048576.0
   gdn_ple_mb = 42.1
   scratch_mb = 450.0 if max_context <= 8192 else (650.0 + max(0, chunk_size - 128) * 0.4)
   budget = vtot - (static_mb + kv_mb + kp_mb + freqs_mb + gdn_ple_mb + scratch_mb)

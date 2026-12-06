@@ -1088,14 +1088,22 @@ def _attend_sparse_qsa_prefill(
   _, cache_kv_after = _update_kv_cache_maybe_q8(block.cache_kv, k_kv, v_kv, start_pos)
 
   # 3. Single-pass RDNA3 O(top_k) sparse prefill HIP kernel (0 MiB Q@K^T scratch, handles symbolic T!)
+  # Only stage host KV prefix into VRAM when N_phys <= 32768 (<=34 MiB); at 128K (136 MiB/layer),
+  # full-prefix staging wastes 136 MiB VRAM scratch and causes O(N^2) PCIe traffic for sparse top-2048 reads!
   from rdna3_sparse_flash_decode import run_rdna3_qsa_sparse_prefill
+  _n_phys = int(cache_kv_after.shape[3])
+  _stage_env = os.environ.get("QWEN4_STAGE_HOST_KV")
+  _stage_kv = (
+    bool(getattr(block, "_kv_host_pinned", False))
+    and ((_stage_env == "1") if _stage_env is not None else (_n_phys <= 32768))
+  )
   attn_kv = run_rdna3_qsa_sparse_prefill(
     q_kv,
     cache_kv_after,
     picked,
     start_pos[0],
     sink_bias=sinks_kv,
-    stage_host_kv_to_vram=bool(getattr(block, "_kv_host_pinned", False)),
+    stage_host_kv_to_vram=_stage_kv,
   )
   if (
     cfg.attn_output_gate and not cross_dev and int(B) == 1 and isinstance(T, UOp)
@@ -1417,14 +1425,16 @@ def _ensure_states_initialized(model: Transformer, mtp_head: Qwen4MTPHead, dev: 
   dummy = Tensor.zeros(1, max_t, hc_cnt, model.config.dim, dtype=dtypes.float32, device=dev)
   min_freqs = model.max_context + max_t
 
-  # Resolve optional QSA KV offload placement (e.g. --kv-device AMD:1 -> USERPTR DDR5!)
+  # Resolve optional QSA KV offload placement (e.g. --kv-device AMD:0:host:kpvram -> 128K DDR5 KV + VRAM cache_kp!)
   kv_target_dev: str | None = None
   kv_host_pinned = False
   kv_include_blk40 = False
+  kp_vram = False
   if kv_device is not None and kv_device.strip():
     try:
-      from exclusive_moe_cache import resolve_kv_device
+      from exclusive_moe_cache import resolve_kv_device, resolve_kv_kp_vram
       kv_target_dev, kv_host_pinned, kv_include_blk40 = resolve_kv_device(kv_device, model.max_context)
+      kp_vram = resolve_kv_kp_vram(kv_device, model.max_context)
     except ImportError:
       kv_target_dev = kv_device.strip()
       kv_host_pinned = kv_target_dev.upper().startswith("AMD:1")
@@ -1442,6 +1452,7 @@ def _ensure_states_initialized(model: Transformer, mtp_head: Qwen4MTPHead, dev: 
         if not hasattr(blk, "cache_kv"):
           blk._kv_device = kv_target_dev
           blk._kv_host_pinned = kv_host_pinned
+          blk._kp_vram = kp_vram
     blk._init_state(dummy)
     if hasattr(blk, "ple"):
       blk.ple._init_state(dummy)

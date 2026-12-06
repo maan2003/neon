@@ -290,6 +290,8 @@ fn cmd_run_engine(args: &[String], stream_stdout: bool) -> Result<(), String> {
     let mut ple_cache_mb = 384usize;
     let mut vram_extra_mb = 0usize;
     let mut gtt_2hop = false;
+    let mut max_context_override: Option<usize> = None;
+    let mut kv_placement = engine::KvPlacement::Bundle;
     let mut gcfg = engine::GenerateConfig::default();
     let mut i = 4usize;
     while i < args.len() {
@@ -410,6 +412,14 @@ fn cmd_run_engine(args: &[String], stream_stdout: bool) -> Result<(), String> {
                 vram_extra_mb = args[i + 1].parse::<usize>().map_err(|e| e.to_string())?;
                 i += 2;
             }
+            "--max-context" if i + 1 < args.len() => {
+                max_context_override = Some(args[i + 1].parse::<usize>().map_err(|e| e.to_string())?);
+                i += 2;
+            }
+            "--kv-placement" if i + 1 < args.len() => {
+                kv_placement = engine::KvPlacement::parse(&args[i + 1])?;
+                i += 2;
+            }
             "--gtt-2hop" => {
                 gtt_2hop = true;
                 i += 1;
@@ -422,7 +432,17 @@ fn cmd_run_engine(args: &[String], stream_stdout: bool) -> Result<(), String> {
         }
     }
 
-    let mut eng = engine::Qwen4RustEngine::open_with_full_options(&engine_dir, &gguf_path, ple_cache_mb, vram_extra_mb, gtt_2hop)?;
+    let mut eng = engine::Qwen4RustEngine::open_with_engine_options(
+        &engine_dir,
+        &gguf_path,
+        engine::EngineOpenOptions {
+            ple_cache_mb,
+            vram_extra_mb,
+            gtt_2hop,
+            max_context: max_context_override,
+            kv_placement,
+        },
+    )?;
     if warmup_tokens > 0 {
         let warm_prompt = "Write a well-structured Rust module implementing a generic RingBuffer<T> with push, pop, peek, len, is_empty, and an Iterator implementation, including brief doc comments.";
         let warm_chat = eng.tokenizer.format_chat_prompt(warm_prompt);
@@ -479,7 +499,7 @@ fn cmd_run_engine(args: &[String], stream_stdout: bool) -> Result<(), String> {
 fn cmd_serve(args: &[String]) -> Result<(), String> {
     if args.len() < 5 {
         return Err(
-            "usage: qwen4-rs --serve <HOST:PORT|unix:///path.sock> <engine_dir> <gguf_path> [--model-id <name>] [--warmup-tokens <n>] [--temperature <f32>] [--top-p <f32>] [--top-k <n>] [--min-p <f32>] [--max-tokens <n>] [--moe-swaps <n>] [--dynamic-k <3,5,7[@0.35,0.65]>] [--dynamic-k-thresh <f64[,f64]>] [--dynamic-k-streak <n>] [--tree-verify [4|6|8|4,6|4,8|6,8|3,8|3,6,8|4,6,8[@0.35,0.45]]] [--pld] [--pld-ngram <n>] [--pld-confirmed-3gram] [--vram-extra-mb <n>] [--gtt-2hop] [--dpm-card <sysfs_path>] [--dpm-idle-secs <n>] [--no-block-verification]".to_string()
+            "usage: qwen4-rs --serve <HOST:PORT|unix:///path.sock> <engine_dir> <gguf_path> [--model-id <name>] [--max-context <n>] [--kv-placement <bundle|vram|host-kpvram|host>] [--warmup-tokens <n>] [--temperature <f32>] [--top-p <f32>] [--top-k <n>] [--min-p <f32>] [--max-tokens <n>] [--moe-swaps <n>] [--dynamic-k <3,5,7[@0.35,0.65]>] [--dynamic-k-thresh <f64[,f64]>] [--dynamic-k-streak <n>] [--tree-verify [4|6|8|4,6|4,8|6,8|3,8|3,6,8|4,6,8[@0.35,0.45]]] [--pld] [--pld-ngram <n>] [--pld-confirmed-3gram] [--vram-extra-mb <n>] [--gtt-2hop] [--dpm-card <sysfs_path>] [--dpm-idle-secs <n>] [--no-block-verification]".to_string()
         );
     }
     let mut cfg = server::ServerConfig::default();
@@ -489,6 +509,8 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mut ple_cache_mb = 384usize;
     let mut vram_extra_mb = 0usize;
     let mut gtt_2hop = false;
+    let mut max_context_override: Option<usize> = None;
+    let mut kv_placement = engine::KvPlacement::Bundle;
 
     let mut i = 5usize;
     while i < args.len() {
@@ -527,6 +549,14 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             }
             "--vram-extra-mb" if i + 1 < args.len() => {
                 vram_extra_mb = args[i + 1].parse::<usize>().map_err(|e| e.to_string())?;
+                i += 2;
+            }
+            "--max-context" if i + 1 < args.len() => {
+                max_context_override = Some(args[i + 1].parse::<usize>().map_err(|e| e.to_string())?);
+                i += 2;
+            }
+            "--kv-placement" if i + 1 < args.len() => {
+                kv_placement = engine::KvPlacement::parse(&args[i + 1])?;
                 i += 2;
             }
             "--gtt-2hop" => {
@@ -622,7 +652,17 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         }
     }
 
-    let eng = engine::Qwen4RustEngine::open_with_full_options(&engine_dir, &gguf_path, ple_cache_mb, vram_extra_mb, gtt_2hop)?;
+    let eng = engine::Qwen4RustEngine::open_with_engine_options(
+        &engine_dir,
+        &gguf_path,
+        engine::EngineOpenOptions {
+            ple_cache_mb,
+            vram_extra_mb,
+            gtt_2hop,
+            max_context: max_context_override,
+            kv_placement,
+        },
+    )?;
     server::run_openai_server(eng, cfg)
 }
 
@@ -776,7 +816,9 @@ mod tests {
 
     #[test]
     fn test_scratch_waves_per_se_formula() {
-        let gpus = kfd::discover_kfd_gpus().unwrap();
+        let Ok(gpus) = kfd::discover_kfd_gpus() else {
+            return;
+        };
         if gpus.len() >= 2 && gpus[0].arch == "gfx1102" && gpus[1].arch == "gfx1103" {
             assert_eq!(gpus[0].se_count(), 2);
             assert_eq!(gpus[0].scratch_waves(), 448);

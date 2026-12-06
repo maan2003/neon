@@ -2389,7 +2389,9 @@ def run_rdna3_qsa_sparse_prefill(
   assert tr_off == 0, f"sparse_prefill expects bare T_real, got offset {tr_off}"
 
   kv_for_attn = kv_h
-  if stage_host_kv_to_vram:
+  _stage_env = os.environ.get("QWEN4_STAGE_HOST_KV")
+  eff_stage_kv = stage_host_kv_to_vram and ((_stage_env == "1") if _stage_env is not None else (N_phys <= 32768))
+  if eff_stage_kv:
     grid_x = min(128, max(1, (N_phys + 7) // 8))
     st_name = f"rdna3_stage_kv_pref_B{B}_HKV{H_KV}_N{N_phys}_D{D}_gx{grid_x}{q8_tag}"
     st_src = render_stage_kv_prefix_hip(B=B, H_KV=H_KV, N_phys=N_phys, D=D, grid_x=grid_x, kv_q8=kv_q8, fn_name=st_name)

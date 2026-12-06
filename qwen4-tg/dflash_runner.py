@@ -145,10 +145,12 @@ def _ensure_trunk_states_initialized(
 
   kv_target_dev: str | None = None
   kv_host_pinned = False
+  kp_vram = False
   if kv_device is not None and kv_device.strip():
     try:
-      from exclusive_moe_cache import resolve_kv_device
+      from exclusive_moe_cache import resolve_kv_device, resolve_kv_kp_vram
       kv_target_dev, kv_host_pinned, _ = resolve_kv_device(kv_device, model.max_context)
+      kp_vram = resolve_kv_kp_vram(kv_device, model.max_context)
     except ImportError:
       kv_target_dev = kv_device.strip()
       kv_host_pinned = kv_target_dev.upper().startswith("AMD:1")
@@ -163,6 +165,7 @@ def _ensure_trunk_states_initialized(
       if not hasattr(blk, "cache_kv"):
         blk._kv_device = kv_target_dev
         blk._kv_host_pinned = kv_host_pinned
+        blk._kp_vram = kp_vram
     blk._init_state(dummy)
     if hasattr(blk, "ple"):
       blk.ple._init_state(dummy)
