@@ -51,10 +51,14 @@ def is_rdna4_device(device: str | None) -> bool:
   if not isinstance(device, str):
     return False
   try:
-    tgt = str(Device[Device.canonicalize(device)].renderer.target).lower()
+    tgt = str(Device.target_for(Device.canonicalize(device))).lower()
     return ("gfx12" in tgt) or ("(12," in tgt)
   except Exception:
-    return "gfx12" in device.lower()
+    try:
+      tgt = str(Device[Device.canonicalize(device)].renderer.target).lower()
+      return ("gfx12" in tgt) or ("(12," in tgt)
+    except Exception:
+      return "gfx12" in device.lower()
 
 
 def trellis_u16_per_tile(K: int | float) -> int:

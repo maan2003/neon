@@ -102,10 +102,14 @@ def is_rdna3_hip_device(dev: str | tuple[str, ...] | None) -> bool:
   if not isinstance(dev, str):
     return False
   try:
-    tgt = str(Device[dev].renderer.target)
-    return ("gfx11" in tgt) or ("gfx12" in tgt)
+    tgt = str(Device.target_for(Device.canonicalize(dev))).lower()
+    return ("gfx11" in tgt) or ("gfx12" in tgt) or ("(11," in tgt) or ("(12," in tgt)
   except Exception:
-    return False
+    try:
+      tgt = str(Device[Device.canonicalize(dev)].renderer.target).lower()
+      return ("gfx11" in tgt) or ("gfx12" in tgt) or ("(11," in tgt) or ("(12," in tgt)
+    except Exception:
+      return False
 
 
 # ---------------------------------------------------------------------------

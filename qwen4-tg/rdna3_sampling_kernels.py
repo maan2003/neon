@@ -29,6 +29,12 @@ def is_rdna3_sampling_supported(dev: str) -> bool:
   ds = str(dev)
   if ds.startswith("AMD") or ds.startswith("NULL"):
     try:
+      tgt = str(Device.target_for(Device.canonicalize(dev))).lower()
+      if ("gfx11" in tgt) or ("(11," in tgt) or ("gfx12" in tgt) or ("(12," in tgt):
+        return True
+    except Exception:
+      pass
+    try:
       d = Device[dev]
       rend = getattr(d, "renderer", None)
       info = " ".join(

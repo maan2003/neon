@@ -423,10 +423,15 @@ def _is_rdna4_device(dev: str | None) -> bool:
     return False
   try:
     from tinygrad import Device
-    tgt = str(Device[Device.canonicalize(dev)].renderer.target).lower()
+    tgt = str(Device.target_for(Device.canonicalize(dev))).lower()
     return ("gfx12" in tgt) or ("(12," in tgt)
   except Exception:
-    return "gfx12" in dev.lower()
+    try:
+      from tinygrad import Device
+      tgt = str(Device[Device.canonicalize(dev)].renderer.target).lower()
+      return ("gfx12" in tgt) or ("(12," in tgt)
+    except Exception:
+      return "gfx12" in dev.lower()
 
 
 @functools.cache

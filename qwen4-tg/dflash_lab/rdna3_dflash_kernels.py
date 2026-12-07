@@ -188,6 +188,12 @@ def is_rdna3_dflash_supported(device: str) -> bool:
     d = Device.canonicalize(device)
     if d.startswith("CPU") or d.startswith("CLANG") or d.startswith("PYTHON"):
       return False
+    try:
+      tgt_s = str(Device.target_for(d)).lower()
+      if "gfx11" in tgt_s or "gfx12" in tgt_s or "(11," in tgt_s or "(12," in tgt_s:
+        return True
+    except Exception:
+      pass
     dev_obj = Device[d]
     ren = dev_obj.renderer
     arch = str(

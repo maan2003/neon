@@ -88,7 +88,15 @@ def _excl_amd_arch(dev: str) -> int | None:
   if tgt is not None:
     return tgt[0]
   try:
-    tgt_s = str(Device[dev].renderer.target)
+    tgt_s = str(Device.target_for(Device.canonicalize(dev))).lower()
+    if "gfx12" in tgt_s or "(12," in tgt_s:
+      return 12
+    if "gfx11" in tgt_s or "(11," in tgt_s:
+      return 11
+  except Exception:
+    pass
+  try:
+    tgt_s = str(Device[dev].renderer.target).lower()
     if "gfx12" in tgt_s:
       return 12
     if "gfx11" in tgt_s:
