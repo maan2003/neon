@@ -467,6 +467,46 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 256))) {kname}(
   return src, (n_wg, 1, 1), (256, 1, 1), kname
 
 
+@functools.cache
+def _gen_exl3_moe_reduce_slots(
+  x_rows: int, slots: int = 8, out_features: int = 2048, out_fp16: bool = False,
+) -> tuple[str, tuple[int, int, int], tuple[int, int, int], str]:
+  """Deterministic coalesced slot reduction `[x_rows, slots, out_features] f32 -> [x_rows, out_features] f32|f16`.
+  Masks `sel_flat[tok * slots + s] >= 0` so unrouted/padded slots contribute 0 without needing an `out_zero` pass."""
+  assert out_features % 256 == 0
+  n_wg_x = out_features // 256
+  dt_tag = "f16" if out_fp16 else "f32"
+  dst_t = "half" if out_fp16 else "float"
+  store_stmt = (
+    "half4 o4 = {(half)acc[0], (half)acc[1], (half)acc[2], (half)acc[3]};\n"
+    f"  *((half4*)(dst + (size_t)tok * {out_features}u + col)) = o4;"
+    if out_fp16
+    else f"*((float4*)(dst + (size_t)tok * {out_features}u + col)) = acc;"
+  )
+  kname = f"rdna3_exl3_moe_reduce_r{x_rows}_s{slots}_o{out_features}_{dt_tag}"
+  src = _HIP_EXL3_COMMON + f"""
+GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 64))) {kname}(
+    {dst_t}* __restrict__ dst,
+    const float* __restrict__ slot_out,
+    const int* __restrict__ sel_flat) {{
+  int col = ((int)__ockl_get_group_id(0) * 64 + (int)__ockl_get_local_id(0)) * 4;
+  int tok = (int)__ockl_get_group_id(1);
+  if (tok >= {x_rows}) return;
+  float4 acc = {{0.0f, 0.0f, 0.0f, 0.0f}};
+  const int* srow = sel_flat + (size_t)tok * {slots}u;
+  const float* base = slot_out + (size_t)tok * {(slots * out_features)}u + col;
+  #pragma unroll
+  for (int s = 0; s < {slots}; s++) {{
+    if (srow[s] >= 0) {{
+      acc += *((const float4*)(base + (size_t)s * {out_features}u));
+    }}
+  }}
+  {store_stmt}
+}}
+"""
+  return src, (n_wg_x, x_rows, 1), (64, 1, 1), kname
+
+
 def exl3_moe_prefill_wmma_layer(
   x: Tensor,
   wg_bank: Tensor,
@@ -534,6 +574,28 @@ def exl3_moe_prefill_wmma_layer(
     (tokens_total, 512), dtypes.float16, dev, gu_kn, gu_src, gu_gs, gu_ls,
     wg_bank, wu_bank, x_flat, ss, tbs, ts, tc, mo,
   )
+  ordered = (
+    (rdna4 and os.environ.get("RDNA4_EXL3_MOE_ORDERED", "1") != "0")
+    or (os.environ.get("RDNA3_EXL3_MOE_ORDERED", "0") == "1")
+  )
+  if ordered:
+    dn_src, dn_gs, dn_ls, dn_kn = _gen_exl3_moe_dn_wmma(
+      K, slot_bound, max_tiles, nt=dev_is_apu, m_tile=eff_m_tile, rdna4=rdna4, ordered=True,
+    )
+    slot_out = _launch_hip(
+      (tokens_total, 2048), dtypes.float32, dev, dn_kn, dn_src, dn_gs, dn_ls,
+      wd_bank, act_fp16, probs_flat, ss, tbs, ts, tc, mo,
+    )
+    red_src, red_gs, red_ls, red_kn = _gen_exl3_moe_reduce_slots(
+      x_rows, slots=slots, out_features=2048, out_fp16=out_fp16,
+    )
+    out = _launch_hip(
+      (x_rows, 2048), dtypes.float16 if out_fp16 else dtypes.float32, dev, red_kn, red_src, red_gs, red_ls,
+      slot_out, sel_flat,
+    )
+    ret = out.reshape(B, Tm, 2048)
+    return ret[:, :T, :] if is_sym else ret
+
   z_src, z_gs, z_ls, z_kn = _gen_exl3_zero_f32(x_rows * 2048)
   out_zero = _launch_hip((x_rows, 2048), dtypes.float32, dev, z_kn, z_src, z_gs, z_ls, mo)
   dn_src, dn_gs, dn_ls, dn_kn = _gen_exl3_moe_dn_wmma(

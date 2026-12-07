@@ -115,8 +115,8 @@ _RE_MOE_GU_WMMA = re.compile(
 )
 
 _RE_MOE_DN_WMMA = re.compile(
-  r"^rdna3_exl3_moe_dn_wmma(?:_m(?P<mtile>32|64))?_k(?P<k>[0-9p]+)_s(?P<s>\d+)_mt(?P<mt>\d+)"
-  r"(?P<nt>_nt)?$"
+  r"^(?P<arch>rdna[34])_exl3_moe_dn_wmma(?:_m(?P<mtile>32|64))?_k(?P<k>[0-9p]+)_s(?P<s>\d+)_mt(?P<mt>\d+)"
+  r"(?P<nt>_nt)?(?P<ord>_ord)?$"
 )
 
 _RE_EMBED = re.compile(
@@ -341,6 +341,8 @@ def generate_exl3_kernel_source(
       max_tiles=int(m.group("mt")),
       nt=bool(m.group("nt")),
       m_tile=int(m.group("mtile")) if m.group("mtile") else 16,
+      rdna4=(m.group("arch") == "rdna4"),
+      ordered=bool(m.group("ord")),
     )
 
   if m := _RE_EMBED.match(kname):

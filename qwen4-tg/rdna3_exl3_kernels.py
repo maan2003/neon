@@ -2548,9 +2548,11 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 256))) {kname}(
 def _gen_exl3_moe_dn_wmma(
   K: int | float, n_slots: int, max_tiles: int, *,
   out_features: int = 2048, in_features: int = 512, nt: bool = False, m_tile: int = 16,
-  rdna4: bool = False,
+  rdna4: bool = False, ordered: bool = False,
 ) -> tuple[str, tuple[int, int, int], tuple[int, int, int], str]:
-  """Fused EXL3 MoE Down+Probs+AtomicAdd WMMA 16x16x16 Prefill (m_tile in {16, 32, 64}, RDNA3 & RDNA4, locked slot ABI)."""
+  """Fused EXL3 MoE Down+Probs WMMA 16x16x16 Prefill (m_tile in {16, 32, 64}, RDNA3 & RDNA4, locked slot ABI).
+  When `ordered=True`, writes one coalesced non-atomic `float4` per routed slot `(sl, col)` to `[tokens_total, out_features]`
+  for deterministic 8-way reduction (eliminates `out_zero` and RDNA4 multi-SE L2 `global_atomic_add_f32` non-determinism)."""
   k2 = k_to_k2(K)
   assert m_tile in (16, 32, 64), f"unsupported m_tile={m_tile}"
   assert out_features == 2048 and in_features == 512
@@ -2565,7 +2567,19 @@ def _gen_exl3_moe_dn_wmma(
   slot_bytes = svh_off + out_features * 2
   mtag = f"_m{m_tile}" if m_tile in (32, 64) else ""
   arch_pfx = "rdna4" if rdna4 else "rdna3"
-  kname = f"{arch_pfx}_exl3_moe_dn_wmma{mtag}_k{k2_tag(k2)}_s{n_slots}_mt{max_tiles}{'_nt' if nt else ''}"
+  ord_tag = "_ord" if ordered else ""
+  kname = f"{arch_pfx}_exl3_moe_dn_wmma{mtag}_k{k2_tag(k2)}_s{n_slots}_mt{max_tiles}{'_nt' if nt else ''}{ord_tag}"
+  store_emit = (
+    f"float* dst = out + (size_t)sl * {out_features}u + col_base + off;\n"
+    "        float4 o4 = {h0 * (v0 * pj), h1 * (v1 * pj), h2 * (v2 * pj), h3 * (v3 * pj)};\n"
+    "        *((float4*)dst) = o4;"
+    if ordered
+    else f"float* dst = out + (size_t)(sl >> 3) * {out_features}u + col_base + off;\n"
+         "        ATOMIC_ADD_F32(dst + 0, h0 * (v0 * pj));\n"
+         "        ATOMIC_ADD_F32(dst + 1, h1 * (v1 * pj));\n"
+         "        ATOMIC_ADD_F32(dst + 2, h2 * (v2 * pj));\n"
+         "        ATOMIC_ADD_F32(dst + 3, h3 * (v3 * pj));"
+  )
   frag_t = "half8" if rdna4 else "half16"
   k_sub_off = "half_w * 8" if rdna4 else "0"
   wmma_op = "__builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12" if rdna4 else "WMMA_F16_F32"
@@ -2743,11 +2757,7 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 256), {wpe})) {knam
         float h2 = smem.y_lds[row][off + 2], h3 = smem.y_lds[row][off + 3];
         had_128_wave32(&h0, &h1, &h2, &h3, lane);
         float pj = probs[sl];
-        float* dst = out + (size_t)(sl >> 3) * {out_features}u + col_base + off;
-        ATOMIC_ADD_F32(dst + 0, h0 * (v0 * pj));
-        ATOMIC_ADD_F32(dst + 1, h1 * (v1 * pj));
-        ATOMIC_ADD_F32(dst + 2, h2 * (v2 * pj));
-        ATOMIC_ADD_F32(dst + 3, h3 * (v3 * pj));
+        {store_emit}
       }}
     }}
     return;
@@ -2840,11 +2850,7 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 256), {wpe})) {knam
         float h2 = smem.y_lds[row][off + 2], h3 = smem.y_lds[row][off + 3];
         had_128_wave32(&h0, &h1, &h2, &h3, lane);
         float pj = probs[sl];
-        float* dst = out + (size_t)(sl >> 3) * {out_features}u + col_base + off;
-        ATOMIC_ADD_F32(dst + 0, h0 * (v0 * pj));
-        ATOMIC_ADD_F32(dst + 1, h1 * (v1 * pj));
-        ATOMIC_ADD_F32(dst + 2, h2 * (v2 * pj));
-        ATOMIC_ADD_F32(dst + 3, h3 * (v3 * pj));
+        {store_emit}
       }}
     }}
     if (sub + 1 < n_subs) WG_BARRIER();
@@ -2954,11 +2960,7 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 256))) {kname}(
       float h0 = smem.y_lds[row][off + 0], h1 = smem.y_lds[row][off + 1], h2 = smem.y_lds[row][off + 2], h3 = smem.y_lds[row][off + 3];
       had_128_wave32(&h0, &h1, &h2, &h3, lane);
       float pj = probs[sl];
-      float* dst = out + (size_t)(sl >> 3) * {out_features}u + col_base + off;
-      ATOMIC_ADD_F32(dst + 0, h0 * (v0 * pj));
-      ATOMIC_ADD_F32(dst + 1, h1 * (v1 * pj));
-      ATOMIC_ADD_F32(dst + 2, h2 * (v2 * pj));
-      ATOMIC_ADD_F32(dst + 3, h3 * (v3 * pj));
+      {store_emit}
     }}
   }}
 }}
