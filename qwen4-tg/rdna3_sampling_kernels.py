@@ -39,7 +39,7 @@ def is_rdna3_sampling_supported(dev: str) -> bool:
           getattr(rend, "target", ""),
         ) if x is not None
       )
-      return ("gfx11" in info) or ("(11," in info)
+      return ("gfx11" in info) or ("(11," in info) or ("gfx12" in info) or ("(12," in info)
     except Exception:
       return False
   return False

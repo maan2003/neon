@@ -2249,12 +2249,24 @@ def make_amd_vec_dot_f16_dyn_kernel(max_bt: int, dim: int, *, x_f16: bool = True
   return UOp.group(p1, st_o).sink(arg=KernelInfo(f"amd_vec_dot_dyn_{max_bt}x{dim}_{tag}", opts_to_apply=()))
 
 
+def _is_rdna4_device(dev: str | None) -> bool:
+  if not isinstance(dev, str):
+    return False
+  try:
+    from tinygrad import Device
+    tgt = str(Device[Device.canonicalize(dev)].renderer.target).lower()
+    return ("gfx12" in tgt) or ("(12," in tgt)
+  except Exception:
+    return "gfx12" in dev.lower()
+
+
 @functools.cache
 def _gen_rdna3_q80_hcmix_wmma_dyn(
   max_bt: int, C: int, dim: int, in_f: int,
   *, xn_f16: bool = True, out_f16: bool = True, has_sym_t: bool = True,
+  rdna4: bool = False,
 ) -> tuple[str, tuple[int, int, int], tuple[int, int, int], str]:
-  """Fused RDNA3 Wave32 Q8_0 hc_up (C*dim x in_f) WMMA + hc_mix (sigmoid * xn + mean_c).
+  """Fused RDNA3/RDNA4 Wave32 Q8_0 hc_up (C*dim x in_f) WMMA + hc_mix (sigmoid * xn + mean_c).
 
   Eliminates the entire 32 MiB FP32 intermediate `up` tensor at T=1024 (-32 MiB scratch VRAM,
   -5.12 GB GDDR6 write+read across 80 calls, zero 32 MB Infinity Cache eviction!).
@@ -2270,7 +2282,40 @@ def _gen_rdna3_q80_hcmix_wmma_dyn(
   t_param = ",\n    int t_real" if has_sym_t else ""
   t_lim = "t_real" if has_sym_t else str(max_bt)
   tag = f"{'h' if xn_f16 else 'f'}{'h' if out_f16 else 'f'}_{'sym' if has_sym_t else 'stat'}"
-  kname = f"rdna3_q80_hcmix_wmma_dyn_{max_bt}x{C}x{dim}_k{in_f}_{tag}"
+  arch_pfx = "rdna4" if rdna4 else "rdna3"
+  kname = f"{arch_pfx}_q80_hcmix_wmma_dyn_{max_bt}x{C}x{dim}_k{in_f}_{tag}"
+  if rdna4:
+    wmma_kk_body = """      const half* ap = ds_row_base + (size_t)(kt * 64 + kk * 16 + lg * 8);
+      half8 af = *(const half8*)(ap);
+      #pragma unroll
+      for (int c = 0; c < 4; ++c) {
+        int br = c * 16 + col;
+        int bswz = br & 7;
+        half8 bf = *(const half8*)&B_lds[buf][br][((kk * 2 + lg) ^ bswz) * 8];
+        acc[c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af, bf, acc[c]);
+      }"""
+    t_out_expr = "bm_base + wave_m * 16 + lg * 8 + i"
+  else:
+    wmma_kk_body = """      const half* ap = ds_row_base + (size_t)(kt * 64 + kk * 16);
+      half8 a0 = *(const half8*)(ap);
+      half8 a1 = *(const half8*)(ap + 8);
+      half16 af = (half16){
+        a0[0], a0[1], a0[2], a0[3], a0[4], a0[5], a0[6], a0[7],
+        a1[0], a1[1], a1[2], a1[3], a1[4], a1[5], a1[6], a1[7]
+      };
+      #pragma unroll
+      for (int c = 0; c < 4; ++c) {
+        int br = c * 16 + col;
+        int bswz = br & 7;
+        half8 b0 = *(const half8*)&B_lds[buf][br][((kk * 2) ^ bswz) * 8];
+        half8 b1 = *(const half8*)&B_lds[buf][br][((kk * 2 + 1) ^ bswz) * 8];
+        half16 bf = (half16){
+          b0[0], b0[1], b0[2], b0[3], b0[4], b0[5], b0[6], b0[7],
+          b1[0], b1[1], b1[2], b1[3], b1[4], b1[5], b1[6], b1[7]
+        };
+        acc[c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bf, acc[c]);
+      }"""
+    t_out_expr = "bm_base + wave_m * 16 + i * 2 + lg"
 
   if xn_f16:
     xn_load_helper = """static __attribute__((device, always_inline)) inline float hcmix_load_xn(
@@ -2403,25 +2448,7 @@ extern "C" __attribute__((global)) void __attribute__((amdgpu_flat_work_group_si
 
     #pragma nounroll
     for (int kk = 0; kk < 4; ++kk) {{
-      const half* ap = ds_row_base + (size_t)(kt * 64 + kk * 16);
-      half8 a0 = *(const half8*)(ap);
-      half8 a1 = *(const half8*)(ap + 8);
-      half16 af = (half16){{
-        a0[0], a0[1], a0[2], a0[3], a0[4], a0[5], a0[6], a0[7],
-        a1[0], a1[1], a1[2], a1[3], a1[4], a1[5], a1[6], a1[7]
-      }};
-      #pragma unroll
-      for (int c = 0; c < 4; ++c) {{
-        int br = c * 16 + col;
-        int bswz = br & 7;
-        half8 b0 = *(const half8*)&B_lds[buf][br][((kk * 2) ^ bswz) * 8];
-        half8 b1 = *(const half8*)&B_lds[buf][br][((kk * 2 + 1) ^ bswz) * 8];
-        half16 bf = (half16){{
-          b0[0], b0[1], b0[2], b0[3], b0[4], b0[5], b0[6], b0[7],
-          b1[0], b1[1], b1[2], b1[3], b1[4], b1[5], b1[6], b1[7]
-        }};
-        acc[c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bf, acc[c]);
-      }}
+{wmma_kk_body}
     }}
     if (kt >= 1) WG_BARRIER();
   }}
@@ -2429,7 +2456,7 @@ extern "C" __attribute__((global)) void __attribute__((amdgpu_flat_work_group_si
   const int d_out = bd_base + col;
   #pragma unroll
   for (int i = 0; i < 8; ++i) {{
-    const int t = bm_base + wave_m * 16 + i * 2 + lg;
+    const int t = {t_out_expr};
     if (t < t_lim) {{
       float m_acc = 0.0f;
       #pragma unroll
@@ -2475,6 +2502,7 @@ def run_amd_q80_hcmix_wmma_dyn(
   is_sym = isinstance(T_real, UOp)
   src_cpp, gsize, lsize, kname = _gen_rdna3_q80_hcmix_wmma_dyn(
     T_max, count, dim, low_rank, xn_f16=xn_f16, out_f16=out_f16, has_sym_t=is_sym,
+    rdna4=_is_rdna4_device(ds.device),
   )
   out_dt = dtypes.float16 if out_f16 else dtypes.float32
   out_buf = UOp.alloc((T_max, dim), out_dt, device=ds.device)

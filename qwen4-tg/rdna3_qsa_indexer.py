@@ -418,6 +418,17 @@ extern "C" IDX_GLOBAL void IDX_LAUNCH_BOUNDS(256) {fn_name}(
 #   64 queries (4 waves x 16) x 32 pools (2 WMMA N-tiles) per iteration ->
 #   16x fewer cache_kp reads vs scalar kQT=4, 100% Tensor-Core WMMA, V=90 (20/32 occ), 0/0 spills!
 # ---------------------------------------------------------------------------
+def _is_rdna4_device(dev: str | None) -> bool:
+  if not isinstance(dev, str):
+    return False
+  try:
+    from tinygrad import Device
+    tgt = str(Device[Device.canonicalize(dev)].renderer.target).lower()
+    return ("gfx12" in tgt) or ("(12," in tgt)
+  except Exception:
+    return "gfx12" in dev.lower()
+
+
 @functools.cache
 def render_qsa_idx_score_wmma_hip(
   B: int,
@@ -431,19 +442,62 @@ def render_qsa_idx_score_wmma_hip(
   grid_x: int = 8,
   dynamic_t: bool = False,
   fn_name: str | None = None,
+  rdna4: bool = False,
 ) -> tuple[str, tuple[int, int, int], tuple[int, int, int], str]:
   assert D == 128 and H == 4, f"WMMA idx_score requires H=4, D=128 (got H={H}, D={D})"
   scale = 1.0 / math.sqrt(float(D))
   off_tag = f"_O{pos_offset}" if pos_offset else ""
   dyn_tag = "_dynT" if dynamic_t else ""
+  arch_pfx = "rdna4" if rdna4 else "rdna3"
   if fn_name is None:
-    fn_name = f"rdna3_idx_score_wmma_B{B}_T{T_q}_H{H}_D{D}_P{P}_kp{kpool}_K{k_pools}_gx{grid_x}{off_tag}{dyn_tag}"
+    fn_name = f"{arch_pfx}_idx_score_wmma_B{B}_T{T_q}_H{H}_D{D}_P{P}_kp{kpool}_K{k_pools}_gx{grid_x}{off_tag}{dyn_tag}"
   t_param = ",\n    const int t_real_in" if dynamic_t else ""
   t_setup = (
     "  const int t_lim = (t_real_in < 0) ? 0 : ((t_real_in > kT) ? kT : t_real_in);\n"
     "  if (q_base >= t_lim) return;"
     if dynamic_t else "  const int t_lim = kT;"
   )
+  wmma_macro = (
+    "#define IDX_WMMA(a, b, c) __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12((a), (b), (c))"
+    if rdna4
+    else "#define IDX_WMMA(a, b, c) __builtin_amdgcn_wmma_f32_16x16x16_f16_w32((a), (b), (c))"
+  )
+  if rdna4:
+    wmma_k_body = """        half8 a_frag = {0,0,0,0,0,0,0,0};
+        if (q_lane_ok) {
+          const float* qp = iq_h + kk * 16 + half_w * 8;
+          float4 v0 = *reinterpret_cast<const float4*>(qp + 0);
+          float4 v1 = *reinterpret_cast<const float4*>(qp + 4);
+          a_frag = (half8){
+            (IDX_HALF)v0[0], (IDX_HALF)v0[1], (IDX_HALF)v0[2], (IDX_HALF)v0[3],
+            (IDX_HALF)v1[0], (IDX_HALF)v1[1], (IDX_HALF)v1[2], (IDX_HALF)v1[3],
+          };
+        }
+        half8 b0_frag = *reinterpret_cast<const half8*>(&K_lds[lane16 * 136 + kk * 16 + half_w * 8]);
+        half8 b1_frag = *reinterpret_cast<const half8*>(&K_lds[(16 + lane16) * 136 + kk * 16 + half_w * 8]);
+        h0 = IDX_WMMA(a_frag, b0_frag, h0);
+        h1 = IDX_WMMA(a_frag, b1_frag, h1);"""
+    q_out_expr = "q_base + wave * 16 + half_w * 8 + j"
+  else:
+    wmma_k_body = """        half16 a_frag = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+        if (q_lane_ok) {
+          const float* qp = iq_h + kk * 16;
+          float4 v0 = *reinterpret_cast<const float4*>(qp + 0);
+          float4 v1 = *reinterpret_cast<const float4*>(qp + 4);
+          float4 v2 = *reinterpret_cast<const float4*>(qp + 8);
+          float4 v3 = *reinterpret_cast<const float4*>(qp + 12);
+          a_frag = (half16){
+            (IDX_HALF)v0[0], (IDX_HALF)v0[1], (IDX_HALF)v0[2], (IDX_HALF)v0[3],
+            (IDX_HALF)v1[0], (IDX_HALF)v1[1], (IDX_HALF)v1[2], (IDX_HALF)v1[3],
+            (IDX_HALF)v2[0], (IDX_HALF)v2[1], (IDX_HALF)v2[2], (IDX_HALF)v2[3],
+            (IDX_HALF)v3[0], (IDX_HALF)v3[1], (IDX_HALF)v3[2], (IDX_HALF)v3[3],
+          };
+        }
+        half16 b0_frag = *reinterpret_cast<const half16_a16*>(&K_lds[lane16 * 136 + kk * 16]);
+        half16 b1_frag = *reinterpret_cast<const half16_a16*>(&K_lds[(16 + lane16) * 136 + kk * 16]);
+        h0 = IDX_WMMA(a_frag, b0_frag, h0);
+        h1 = IDX_WMMA(a_frag, b1_frag, h1);"""
+    q_out_expr = "q_base + wave * 16 + j * 2 + half_w"
   body = f"""
 typedef unsigned int uint32_t;
 typedef unsigned short uint16_t;
@@ -461,7 +515,7 @@ extern "C" __attribute__((device, const)) size_t __ockl_get_group_id(unsigned in
 #define IDX_DEVICE __attribute__((device))
 #define IDX_LAUNCH_BOUNDS(n) __attribute__((amdgpu_flat_work_group_size(1, n)))
 #define IDX_SHARED __attribute__((shared, aligned(16)))
-#define IDX_WMMA(a, b, c) __builtin_amdgcn_wmma_f32_16x16x16_f16_w32((a), (b), (c))
+{wmma_macro}
 static inline IDX_DEVICE int idx_tid() {{ return (int)__ockl_get_local_id(0); }}
 static inline IDX_DEVICE int idx_bid_x() {{ return (int)__ockl_get_group_id(0); }}
 static inline IDX_DEVICE int idx_bid_y() {{ return (int)__ockl_get_group_id(1); }}
@@ -550,24 +604,7 @@ extern "C" IDX_GLOBAL void IDX_LAUNCH_BOUNDS(128) {fn_name}(
       float8 h1 = {{0,0,0,0,0,0,0,0}};
       #pragma unroll 1
       for (int kk = 0; kk < 8; ++kk) {{
-        half16 a_frag = {{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}};
-        if (q_lane_ok) {{
-          const float* qp = iq_h + kk * 16;
-          float4 v0 = *reinterpret_cast<const float4*>(qp + 0);
-          float4 v1 = *reinterpret_cast<const float4*>(qp + 4);
-          float4 v2 = *reinterpret_cast<const float4*>(qp + 8);
-          float4 v3 = *reinterpret_cast<const float4*>(qp + 12);
-          a_frag = (half16){{
-            (IDX_HALF)v0[0], (IDX_HALF)v0[1], (IDX_HALF)v0[2], (IDX_HALF)v0[3],
-            (IDX_HALF)v1[0], (IDX_HALF)v1[1], (IDX_HALF)v1[2], (IDX_HALF)v1[3],
-            (IDX_HALF)v2[0], (IDX_HALF)v2[1], (IDX_HALF)v2[2], (IDX_HALF)v2[3],
-            (IDX_HALF)v3[0], (IDX_HALF)v3[1], (IDX_HALF)v3[2], (IDX_HALF)v3[3],
-          }};
-        }}
-        half16 b0_frag = *reinterpret_cast<const half16_a16*>(&K_lds[lane16 * 136 + kk * 16]);
-        half16 b1_frag = *reinterpret_cast<const half16_a16*>(&K_lds[(16 + lane16) * 136 + kk * 16]);
-        h0 = IDX_WMMA(a_frag, b0_frag, h0);
-        h1 = IDX_WMMA(a_frag, b1_frag, h1);
+{wmma_k_body}
       }}
       #pragma unroll
       for (int j = 0; j < 8; ++j) {{
@@ -580,7 +617,7 @@ extern "C" IDX_GLOBAL void IDX_LAUNCH_BOUNDS(128) {fn_name}(
     const int p1 = p_base + 16 + lane16;
     #pragma unroll
     for (int j = 0; j < 8; ++j) {{
-      const int q_out = q_base + wave * 16 + j * 2 + half_w;
+      const int q_out = {q_out_expr};
       if (q_out < t_lim) {{
         uint32_t* dst = sc_b + (size_t)q_out * kP;
         if (p0 < n_valid_max) dst[p0] = idx_f32_to_nonneg_u32(tot0[j]);
@@ -992,7 +1029,7 @@ def run_rdna3_qsa_indexer(
     wmma_gx = min(wmma_gx, max(1, (P + 31) // 32))
     src1, g1, l1, kn1 = render_qsa_idx_score_wmma_hip(
       B=B, T_q=T_max, H=H, D=D, P=P, kpool=kpool, k_pools=k_pools,
-      pos_offset=total_off, grid_x=wmma_gx, dynamic_t=dynamic_t,
+      pos_offset=total_off, grid_x=wmma_gx, dynamic_t=dynamic_t, rdna4=_is_rdna4_device(dev),
     )
     if dynamic_t and os.environ.get("RDNA3_QSA_DYN_GS", "1") != "0":
       g1 = lambda bp, _gx=g1[0], _b=B: (_gx, (bp[-1] + 63) // 64, _b)

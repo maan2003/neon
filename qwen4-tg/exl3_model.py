@@ -69,6 +69,7 @@ from rdna3_exl3_kernels import (
   exl3_dense_prefill_wmma,
   exl3_moe_decode_layer,
   exl3_moe_slot_bytes,
+  is_rdna4_device,
   k_to_k2,
 )
 
@@ -97,12 +98,12 @@ def exl3_slot_bytes_for_qtype(qtype: int, out_f: int, in_f: int) -> int:
 
 
 def is_rdna3_hip_device(dev: str | tuple[str, ...] | None) -> bool:
-  """Return True for both live RDNA3 `AMD:*` and CPU-only `DEV=NULL:HIP:gfx11*` targets."""
+  """Return True for live RDNA3/RDNA4 `AMD:*` and `DEV=NULL:HIP:gfx11*/gfx12*` targets."""
   if not isinstance(dev, str):
     return False
   try:
     tgt = str(Device[dev].renderer.target)
-    return "gfx11" in tgt
+    return ("gfx11" in tgt) or ("gfx12" in tgt)
   except Exception:
     return False
 
@@ -517,12 +518,13 @@ def exl3_moe_prefill_wmma_layer(
   probs_flat = (probs_p if probs_p.dtype == dtypes.float32 else probs_p.float()).reshape(tokens_total).contiguous()
   x_flat = x_p.reshape(x_rows, 2048).contiguous()
 
+  rdna4 = is_rdna4_device(dev)
   eff_m_tile = 64 if (m_tile == 32 and Tm >= 1024 and os.environ.get("RDNA3_EXL3_MOE_M64", "1") != "0") else m_tile
   ss, tbs, ts, tc, mo, max_tiles = _rk.rdna3_moe_route_v2(
     sel_flat, slot_map, tokens_total, num_experts, slot_bound, m_tile=eff_m_tile,
   )
   gu_src, gu_gs, gu_ls, gu_kn = _gen_exl3_moe_gu_wmma(
-    K, slot_bound, max_tiles, in_fp16=in_fp16, nt=dev_is_apu, m_tile=eff_m_tile,
+    K, slot_bound, max_tiles, in_fp16=in_fp16, nt=dev_is_apu, m_tile=eff_m_tile, rdna4=rdna4,
   )
   act_fp16 = _launch_hip(
     (tokens_total, 512), dtypes.float16, dev, gu_kn, gu_src, gu_gs, gu_ls,
@@ -531,7 +533,7 @@ def exl3_moe_prefill_wmma_layer(
   z_src, z_gs, z_ls, z_kn = _gen_exl3_zero_f32(x_rows * 2048)
   out_zero = _launch_hip((x_rows, 2048), dtypes.float32, dev, z_kn, z_src, z_gs, z_ls, mo)
   dn_src, dn_gs, dn_ls, dn_kn = _gen_exl3_moe_dn_wmma(
-    K, slot_bound, max_tiles, nt=dev_is_apu, m_tile=eff_m_tile,
+    K, slot_bound, max_tiles, nt=dev_is_apu, m_tile=eff_m_tile, rdna4=rdna4,
   )
   out_f32 = _rk._launch_hip_inplace(
     out_zero, dev, dn_kn, dn_src, dn_gs, dn_ls,

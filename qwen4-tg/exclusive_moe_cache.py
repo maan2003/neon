@@ -88,7 +88,10 @@ def _excl_amd_arch(dev: str) -> int | None:
   if tgt is not None:
     return tgt[0]
   try:
-    if "gfx11" in str(Device[dev].renderer.target):
+    tgt_s = str(Device[dev].renderer.target)
+    if "gfx12" in tgt_s:
+      return 12
+    if "gfx11" in tgt_s:
       return 11
   except Exception:
     pass
@@ -1017,8 +1020,11 @@ class ExclusiveExpertBank:
     n_ram_data_slots: int,
     n_spare_ram_slots: int = 0,
   ):
-    assert n_vram_slots >= 1 and n_ram_data_slots >= 1, f"need >=1 vram and ram slot, got {n_vram_slots}, {n_ram_data_slots}"
+    assert n_vram_slots >= 1 and n_ram_data_slots >= 0, f"need >=1 vram and >=0 ram slots, got {n_vram_slots}, {n_ram_data_slots}"
     assert n_spare_ram_slots >= 0, f"n_spare_ram_slots must be >= 0, got {n_spare_ram_slots}"
+    self.is_all_vram = (n_ram_data_slots == 0)
+    if self.is_all_vram:
+      n_spare_ram_slots = 0
     n_ram_slots = n_ram_data_slots + n_spare_ram_slots
     self.group_id = group_id
     self.sig = sig
@@ -1046,28 +1052,31 @@ class ExclusiveExpertBank:
       eb = _proj_expert_bytes(qtype, out_f, in_f)
       self.vram_projs[name] = _ExclBankProj(vram_device, False, n_vram_slots, eb, qtype, in_f, out_f)
 
-    chosen_ram_dev = Device.canonicalize(ram_device)
-    fb_ram_dev = Device.canonicalize(ram_fallback_device) if ram_fallback_device is not None else None
-    try_devs = [chosen_ram_dev] + ([fb_ram_dev] if (fb_ram_dev and fb_ram_dev != chosen_ram_dev) else [])
-    for target_dev in try_devs:
-      alloced: dict[str, _ExclBankProj] = {}
-      try:
-        for name, qtype, out_f, in_f in proj_specs:
-          eb = _proj_expert_bytes(qtype, out_f, in_f)
-          # Same-device USERPTR -> GTT allowed inside _ExclBankProj; cross-device fallback retries whole group atomically!
-          alloced[name] = _ExclBankProj(target_dev, True, n_ram_slots, eb, qtype, in_f, out_f, fallback_device=None)
-        self.ram_projs = alloced
-        chosen_ram_dev = target_dev
-        break
-      except (BlockingIOError, MemoryError):
-        for p in alloced.values():
-          p.buf.deallocate()
-        if target_dev == try_devs[-1]:
-          raise
+    if self.is_all_vram:
+      chosen_ram_dev = self.vram_device
+    else:
+      chosen_ram_dev = Device.canonicalize(ram_device)
+      fb_ram_dev = Device.canonicalize(ram_fallback_device) if ram_fallback_device is not None else None
+      try_devs = [chosen_ram_dev] + ([fb_ram_dev] if (fb_ram_dev and fb_ram_dev != chosen_ram_dev) else [])
+      for target_dev in try_devs:
+        alloced: dict[str, _ExclBankProj] = {}
+        try:
+          for name, qtype, out_f, in_f in proj_specs:
+            eb = _proj_expert_bytes(qtype, out_f, in_f)
+            # Same-device USERPTR -> GTT allowed inside _ExclBankProj; cross-device fallback retries whole group atomically!
+            alloced[name] = _ExclBankProj(target_dev, True, n_ram_slots, eb, qtype, in_f, out_f, fallback_device=None)
+          self.ram_projs = alloced
+          chosen_ram_dev = target_dev
+          break
+        except (BlockingIOError, MemoryError):
+          for p in alloced.values():
+            p.buf.deallocate()
+          if target_dev == try_devs[-1]:
+            raise
 
-    # Ensure all projections in ram_projs ended up on the same device
-    ram_devs = {p.device for p in self.ram_projs.values()}
-    assert len(ram_devs) == 1, f"group {group_id} RAM projections split across devices {ram_devs}; reduce vram/ram budget or set ram_group_devices"
+      # Ensure all projections in ram_projs ended up on the same device
+      ram_devs = {p.device for p in self.ram_projs.values()}
+      assert len(ram_devs) == 1, f"group {group_id} RAM projections split across devices {ram_devs}; reduce vram/ram budget or set ram_group_devices"
     self.ram_device = chosen_ram_dev
 
     self.expert_total_bytes = sum(p.expert_bytes for p in self.vram_projs.values())
@@ -1214,7 +1223,13 @@ _EXCL_FUSED_PREFILL_ROUTER = bool(int(os.environ.get("EXCL_FUSED_PREFILL_ROUTER"
 
 
 def _can_grouped_bank_proj(bproj: _ExclBankProj, B: int, Tm: int, slots: int, num_experts: int, arch: int | None) -> bool:
-  if not _EXCL_GROUPED_MOE or arch != 11 or (bproj.ggml_type not in _QUANT_TYPES and not _is_exl3_qtype(bproj.ggml_type)):
+  is_exl3 = _is_exl3_qtype(bproj.ggml_type)
+  if not _EXCL_GROUPED_MOE:
+    return False
+  if is_exl3:
+    if arch not in (11, 12):
+      return False
+  elif arch != 11 or bproj.ggml_type not in _QUANT_TYPES:
     return False
   tokens_total = B * Tm * slots
   if num_experts < 1 or num_experts > _UIR_MAX_NUM_EXPERTS:
@@ -1512,14 +1527,16 @@ class ExclusiveMoECache:
     for gid, sig in enumerate(ordered_sigs):
       items = grouped[sig]
       total_group_experts = len(items) * self.num_experts
-      n_vram = min(max(1, vram_counts[gid]), total_group_experts - 1)
+      n_vram = min(max(1, vram_counts[gid]), total_group_experts)
       n_ram_data = total_group_experts - n_vram
+      eff_spare = 0 if n_ram_data == 0 else n_spare
       ram_dev = cfg.ram_group_devices[gid] if (cfg.ram_group_devices and gid in cfg.ram_group_devices) else cfg.ram_device
       bank = ExclusiveExpertBank(
-        gid, sig, self.vram_device, ram_dev, cfg.ram_fallback_device, n_vram, n_ram_data, n_spare_ram_slots=n_spare
+        gid, sig, self.vram_device, ram_dev, cfg.ram_fallback_device, n_vram, n_ram_data, n_spare_ram_slots=eff_spare
       )
       self.banks.append(bank)
       self._sig_to_bank[sig] = bank
+    self.is_all_vram = all(b.is_all_vram for b in self.banks)
 
     # 3. Allocate shared coherent host buffers for slot_map_vram, slot_map_ram, route_log, prefill_log
     cached_specs: list[tuple[int, FFNBlock, ExclusiveExpertBank, dict[str, ExpertFileSource]]] = []
@@ -1613,7 +1630,7 @@ class ExclusiveMoECache:
     self._sdma_linked: dict[tuple[int, int], UOp] = {}
     self._free_sdma_slots: list[int] = []
     self._n_sdma_slots: int = 0
-    if cfg.evict_mode == "sdma":
+    if cfg.evict_mode == "sdma" and not self.is_all_vram:
       if self._async_swaps:
         self._ensure_sdma_async_pool()
       else:
@@ -1794,7 +1811,7 @@ class ExclusiveMoECache:
       eb = sum(s.expert_bytes for s in srcs0.values())
       eb_per_g.append(eb)
       layer_counts.append(len(items))
-      max_vram_per_g.append(len(items) * blk0.config.num_experts - 1)
+      max_vram_per_g.append(len(items) * blk0.config.num_experts)
 
     weighted_cost = sum(lc * eb for lc, eb in zip(layer_counts, eb_per_g))
     slots_per_layer = budget_bytes / max(weighted_cost, 1)
@@ -1971,11 +1988,12 @@ class ExclusiveMoECache:
         for pname in bank.proj_names:
           src_mv = layer_mvs[pname]
           vp = bank.vram_projs[pname]
-          rp = bank.ram_projs[pname]
+          rp = bank.ram_projs.get(pname)
           eb = vp.expert_bytes
           for eid in range(self.num_experts):
             is_vram, slot = assignments[(cl.cache_idx, eid)]
             dst = vp if is_vram else rp
+            assert dst is not None
             dst.host_mv[slot * eb : (slot + 1) * eb] = src_mv[eid * eb : (eid + 1) * eb]
     else:
       # Sort projection tensors by (filepath, base_offset) for sequential NVMe throughput
@@ -1989,11 +2007,12 @@ class ExclusiveMoECache:
         fd = self._fds[fp]
         bank = cl.bank
         vp = bank.vram_projs[pname]
-        rp = bank.ram_projs[pname]
+        rp = bank.ram_projs.get(pname)
         eb = src.expert_bytes
         for eid in range(self.num_experts):
           is_vram, slot = assignments[(cl.cache_idx, eid)]
           dst = vp if is_vram else rp
+          assert dst is not None
           src.read_expert_into(self._fds, eid, dst.host_addr, dst.host_mv, slot * eb)
         # Drop OS page cache immediately after each projection (~100-144 MiB)
         if not _is_exl3_qtype(src.ggml_type):
@@ -2101,13 +2120,14 @@ class ExclusiveMoECache:
       return exl3_moe_decode_layer(h_pad, _g.tensor, _u.tensor, _d.tensor, pk_pad, k_val, _g.n_slots, dev_is_apu=dev_is_apu, out_fp16=out_fp16)[:, :t_cur, :]
 
     def _exclusive_feed_forward(x: Tensor, tokens: Tensor | None = None, *, return_parts: bool = False, sh_gl_pre: Tensor | None = None):
+      all_vram = bank.is_all_vram
       h = (blk.ffn_routed_down(x) if blk.config.expert_latent_dim else x).unsqueeze(2)  # (B, T, 1, D)
-      # RDNA3 zero-LDS wave32 fused MoE router (replaces 7 kernels / 3 barriers -> 1 kernel / 1 barrier!)
+      # RDNA3/RDNA4 zero-LDS wave32 fused MoE router (replaces 7 kernels / 3 barriers -> 1 kernel / 1 barrier!)
       if (
         int(os.environ.get("AMD_FUSED_MICROKERNELS", "1"))
         and isinstance(x.shape[1], int)
         and int(x.shape[1]) <= cl.max_prefill_chunk
-        and cl.vram_arch == 11
+        and cl.vram_arch in (11, 12)
         and cl.num_experts % 32 == 0
         and blk.config.expert_group_count <= 1
         and not hasattr(blk, "exp_probs_b")
@@ -2121,15 +2141,15 @@ class ExclusiveMoECache:
         B_cur, Tm, slots_cur = int(x.shape[0]), int(x.shape[1]), cl.k
         T = Tm
         is_decode = Tm == 1
-        first_ram_proj = bank.ram_projs["gate_up"] if blk.config.expert_gate_up else bank.ram_projs["gate"]
         first_vram_proj = bank.vram_projs["gate_up"] if blk.config.expert_gate_up else bank.vram_projs["gate"]
-        use_grouped_ram = _can_grouped_bank_proj(first_ram_proj, B_cur, Tm, slots_cur, cl.num_experts, cl.ram_arch)
+        first_ram_proj = None if all_vram else (bank.ram_projs["gate_up"] if blk.config.expert_gate_up else bank.ram_projs["gate"])
+        use_grouped_ram = False if all_vram else _can_grouped_bank_proj(first_ram_proj, B_cur, Tm, slots_cur, cl.num_experts, cl.ram_arch)
         use_grouped_vram = _can_grouped_bank_proj(first_vram_proj, B_cur, Tm, slots_cur, cl.num_experts, cl.vram_arch)
         if not use_grouped_ram and not use_grouped_vram:
           logits_raw = blk.ffn_gate_inp(x)
           log_t = cl.route_log_tensor if is_decode else cl.prefill_log_tensor
           rdev = bank.ram_device
-          pack_rr = _RDNA3_PACK_RAM_ROUTE and (rdev != x.device)
+          pack_rr = (not all_vram) and _RDNA3_PACK_RAM_ROUTE and (rdev != x.device)
           sel_gpu, sel_ram, probs, log_store = run_amd_moe_router_topk8(
             logits_raw, cl.slot_map_vram_tensor, cl.slot_map_ram_tensor,
             route_log_tensor=log_t, scale=float(blk.config.routed_scaling_factor), k=slots_cur,
@@ -2140,7 +2160,7 @@ class ExclusiveMoECache:
           while _hu.op in (Ops.RESHAPE, Ops.AFTER): _hu = _hu.src[0]
           if _hu.op not in (Ops.BUFFER, Ops.ALLOC): h_f32 = h_f32.contiguous()
           _can_ram_t3_f16 = False
-          if rdev != x.device and not blk.config.expert_gate_up and isinstance(T, int) and T in (4, 5, 6, 7, 8) and (_AMD_MOE_FP16_IN or _AMD_MOE_FP16_OUT):
+          if (not all_vram) and rdev != x.device and not blk.config.expert_gate_up and isinstance(T, int) and T in (4, 5, 6, 7, 8) and (_AMD_MOE_FP16_IN or _AMD_MOE_FP16_OUT):
             try:
               import rdna3_moe_kernels as _rk_chk
               _rg, _ru, _rd = bank.ram_projs["gate"], bank.ram_projs["up"], bank.ram_projs["down"]
@@ -2154,26 +2174,27 @@ class ExclusiveMoECache:
           _ram_f16_in = _can_ram_t3_f16 and _AMD_MOE_FP16_IN
           _ram_f16_out = _can_ram_t3_f16 and _AMD_MOE_FP16_OUT
           _pre_xh2_gpu = None
-          if rdev != x.device:
-            if _ram_f16_in:
-              import rdna3_moe_kernels as _rk_in
-              _pre_xh2_gpu = _rk_in.prep_x_f16_tn(h_f32)
-              h_r = _pre_xh2_gpu.to(rdev)
-            else:
-              h_r = h_f32.to(rdev)
-            if pack_rr:
-              rr_r = sel_ram.to(rdev)
-              sel_r, probs_r = None, None
+          if not all_vram:
+            if rdev != x.device:
+              if _ram_f16_in:
+                import rdna3_moe_kernels as _rk_in
+                _pre_xh2_gpu = _rk_in.prep_x_f16_tn(h_f32)
+                h_r = _pre_xh2_gpu.to(rdev)
+              else:
+                h_r = h_f32.to(rdev)
+              if pack_rr:
+                rr_r = sel_ram.to(rdev)
+                sel_r, probs_r = None, None
+              else:
+                rr_r = None
+                sel_r, probs_r = sel_ram.to(rdev), probs.to(rdev)
             else:
               rr_r = None
-              sel_r, probs_r = sel_ram.to(rdev), probs.to(rdev)
-          else:
-            rr_r = None
-            h_r, sel_r, probs_r = h_f32, sel_ram, probs
+              h_r, sel_r, probs_r = h_f32, sel_ram, probs
           def _run_side_fast(projs, sel_b, h_in, prb_in, arch_s, luts_s, pk_route=None, gu_in_f16=False, dn_out_f16=False, pre_xh2=None):
             if not blk.config.expert_gate_up:
               _g = projs["gate"]
-              if _is_exl3_qtype(_g.ggml_type) and arch_s == 11:
+              if _is_exl3_qtype(_g.ggml_type) and arch_s in (11, 12):
                 import rdna3_moe_kernels as _rk
                 _is_apu = bool(_rk._is_apu_device(_g.device))
                 return _run_exl3_decode_side(projs, sel_b, h_in, prb_in, pk_route, _is_apu, out_fp16=dn_out_f16)
@@ -2196,15 +2217,17 @@ class ExclusiveMoECache:
             act_s = (act_s if act_s.dtype == dtypes.float32 else act_s.float()).contiguous()
             d_out = _run_exclusive_bank_proj(projs["down"], sel_b, act_s, arch_s, lut=luts_s.get("down"))
             return ((sel_b >= 0).unsqueeze(-1).where(d_out, 0.0) * prb_in.unsqueeze(-1)).sum(axis=-2)
-          out_ram = _run_side_fast(bank.ram_projs, sel_r, h_r, probs_r, cl.ram_arch, ram_luts, pk_route=rr_r, gu_in_f16=_ram_f16_in, dn_out_f16=_ram_f16_out)
-          if rdev != x.device: out_ram = out_ram.to(x.device)
+          out_ram = None
+          if not all_vram:
+            out_ram = _run_side_fast(bank.ram_projs, sel_r, h_r, probs_r, cl.ram_arch, ram_luts, pk_route=rr_r, gu_in_f16=_ram_f16_in, dn_out_f16=_ram_f16_out)
+            if rdev != x.device: out_ram = out_ram.to(x.device)
           # Order shexp strictly AFTER same-device router (sel_gpu) AND schedule shexp BEFORE out_gpu:
           # router + SIG still fire immediately, and keeping sel_gpu live across shexp_down prevents
           # memory_planner from aliasing shexp onto sel_gpu -> eliminates 40x WAR EXEC_BARRIER between moe_dn & shexp_down!
           sh_dep = sel_gpu.uop
           has_shexp = hasattr(blk, "ffn_gate_shexp") and not blk.config.expert_latent_dim
           if has_shexp:
-            want_gl = return_parts and out_ram.ndim == x.ndim and hasattr(blk, "ffn_gate_inp_shexp")
+            want_gl = return_parts and (all_vram or out_ram.ndim == x.ndim) and hasattr(blk, "ffn_gate_inp_shexp")
             if want_gl:
               sh_act, sh_gl = _fused_shexp_act(blk, x, sh_dep, want_gl=True)
             else:
@@ -2212,28 +2235,32 @@ class ExclusiveMoECache:
             shexp = blk.ffn_down_shexp(sh_act)
           out_gpu = _run_side_fast(bank.vram_projs, sel_gpu, h_f32, probs, cl.vram_arch, vram_luts, pre_xh2=_pre_xh2_gpu)
           if has_shexp:
-            if return_parts and out_gpu.ndim == x.ndim and out_ram.ndim == x.ndim:
+            if return_parts and out_gpu.ndim == x.ndim and (all_vram or out_ram.ndim == x.ndim):
+              if all_vram:
+                return (out_gpu, shexp), sh_gl
               return (out_gpu, shexp, out_ram), sh_gl
             if hasattr(blk, "ffn_gate_inp_shexp"):
               shexp = shexp * (x * blk.ffn_gate_inp_shexp["weight"]).sum(axis=-1, keepdim=True).sigmoid()
-            out_local = Tensor((out_gpu + shexp).contiguous().uop.after(log_store))
-            out = out_local + out_ram
+            out_local = Tensor(out_gpu.uop.after(log_store)) + shexp
+            out = out_local if all_vram else (out_local + out_ram)
             res = out.sum(0) if out.ndim == x.ndim + 1 else out
             return (res, None) if return_parts else res
-          if return_parts and not blk.config.expert_latent_dim and out_gpu.ndim == x.ndim and out_ram.ndim == x.ndim:
+          if return_parts and not blk.config.expert_latent_dim and out_gpu.ndim == x.ndim and (all_vram or out_ram.ndim == x.ndim):
+            if all_vram:
+              return out_gpu, None
             return (out_gpu, out_ram), None
-          out_local = Tensor(out_gpu.contiguous().uop.after(log_store))
-          out = out_local + out_ram
+          out_local = Tensor(out_gpu.uop.after(log_store))
+          out = out_local if all_vram else (out_local + out_ram)
           res = out.sum(0) if out.ndim == x.ndim + 1 else out
           return (res, None) if return_parts else res
 
-      # Optional RDNA3 zero-LDS wave32 fused grouped-prefill MoE router (EXCL_FUSED_PREFILL_ROUTER=1):
+      # Optional RDNA3/RDNA4 zero-LDS wave32 fused grouped-prefill MoE router (EXCL_FUSED_PREFILL_ROUTER=1):
       # Replaces pairwise_topk + gather + softmax + pad + slot_map_vram/ram masks + prefill_log (~15-20 ops/layer)
       # with 1 single Wave32 kernel (0B LDS, 0B scratch, <=40 VGPRs) across all 40 layers!
       if (
         _EXCL_FUSED_PREFILL_ROUTER
         and int(x.shape[0]) == 1
-        and cl.vram_arch == 11
+        and cl.vram_arch in (11, 12)
         and cl.num_experts % 32 == 0
         and not blk.config.expert_gate_up
         and blk.config.expert_group_count <= 1
@@ -2247,19 +2274,26 @@ class ExclusiveMoECache:
         T_fp = x.shape[1]
         is_sym_fp = not isinstance(T_fp, int)
         Tm_fp = int(x.max_shape[1]) if is_sym_fp else int(T_fp)
-        if Tm_fp > 1 and _can_grouped_bank_proj(bank.ram_projs["gate"], 1, Tm_fp, cl.k, cl.num_experts, cl.ram_arch) and _can_grouped_bank_proj(bank.vram_projs["gate"], 1, Tm_fp, cl.k, cl.num_experts, cl.vram_arch):
+        _ram_grp_ok = True if all_vram else _can_grouped_bank_proj(bank.ram_projs["gate"], 1, Tm_fp, cl.k, cl.num_experts, cl.ram_arch)
+        if Tm_fp > 1 and _ram_grp_ok and _can_grouped_bank_proj(bank.vram_projs["gate"], 1, Tm_fp, cl.k, cl.num_experts, cl.vram_arch):
           import rdna3_moe_kernels as _rk_fp
           if _rk_fp.RDNA3_WMMA_V3 and _rk_fp.is_standard_swiglu(blk.config):
-            _rg, _ru, _rd = bank.ram_projs["gate"], bank.ram_projs["up"], bank.ram_projs["down"]
             _vg, _vu, _vd = bank.vram_projs["gate"], bank.vram_projs["up"], bank.vram_projs["down"]
-            _exl3_fp = (
-              _is_exl3_qtype(_rg.ggml_type) and _is_exl3_qtype(_vg.ggml_type)
-              and cl.ram_arch == 11 and cl.vram_arch == 11
-            )
-            if _exl3_fp or (
-              _rk_fp.can_fused_wmma_prefill_layer(_rg.ggml_type, _ru.ggml_type, _rd.ggml_type, Tm_fp, cl.k, _rg.out_features, _rg.in_features, cl.num_experts, cl.ram_arch, True, _rg.device)
-              and _rk_fp.can_fused_wmma_prefill_layer(_vg.ggml_type, _vu.ggml_type, _vd.ggml_type, Tm_fp, cl.k, _vg.out_features, _vg.in_features, cl.num_experts, cl.vram_arch, True, _vg.device)
-            ):
+            if all_vram:
+              _rg = _ru = _rd = None
+              _exl3_fp = _is_exl3_qtype(_vg.ggml_type) and cl.vram_arch in (11, 12)
+              _gguf_fp = _rk_fp.can_fused_wmma_prefill_layer(_vg.ggml_type, _vu.ggml_type, _vd.ggml_type, Tm_fp, cl.k, _vg.out_features, _vg.in_features, cl.num_experts, cl.vram_arch, True, _vg.device)
+            else:
+              _rg, _ru, _rd = bank.ram_projs["gate"], bank.ram_projs["up"], bank.ram_projs["down"]
+              _exl3_fp = (
+                _is_exl3_qtype(_rg.ggml_type) and _is_exl3_qtype(_vg.ggml_type)
+                and cl.ram_arch in (11, 12) and cl.vram_arch in (11, 12)
+              )
+              _gguf_fp = (
+                _rk_fp.can_fused_wmma_prefill_layer(_rg.ggml_type, _ru.ggml_type, _rd.ggml_type, Tm_fp, cl.k, _rg.out_features, _rg.in_features, cl.num_experts, cl.ram_arch, True, _rg.device)
+                and _rk_fp.can_fused_wmma_prefill_layer(_vg.ggml_type, _vu.ggml_type, _vd.ggml_type, Tm_fp, cl.k, _vg.out_features, _vg.in_features, cl.num_experts, cl.vram_arch, True, _vg.device)
+              )
+            if _exl3_fp or _gguf_fp:
               from hcq_lab.amd_fused_microkernels import run_amd_moe_prefill_router_topk8
               logits_fp = blk.ffn_gate_inp(x)
               sel_local_gpu_pad, sel_local_ram_pad, probs_pad, log_store = run_amd_moe_prefill_router_topk8(
@@ -2302,8 +2336,12 @@ class ExclusiveMoECache:
                   )
                 return _wmma_side(h_in_p, sel_p, prb_p)
 
+              out_ram = None
               rdev = bank.ram_device
-              if rdev != x.device:
+              if all_vram:
+                sel_local_gpu_after = sel_local_gpu_pad
+                sh_dep = sel_local_gpu_pad.uop
+              elif rdev != x.device:
                 h_r = h_f16_pad.to(rdev)
                 sel_local_ram_r = sel_local_ram_pad.to(rdev)
                 probs_r = probs_pad.to(rdev)
@@ -2333,24 +2371,26 @@ class ExclusiveMoECache:
               if hasattr(blk, "ffn_gate_shexp") and not blk.config.expert_latent_dim:
                 sh_act = _fused_shexp_act(blk, x, sh_dep)
                 shexp = blk.ffn_down_shexp(sh_act)
-                if return_parts and out_gpu.ndim == x.ndim and out_ram.ndim == x.ndim:
+                if return_parts and out_gpu.ndim == x.ndim and (all_vram or out_ram.ndim == x.ndim):
                   sh_gl = (
                     sh_gl_pre
                     if sh_gl_pre is not None
                     else ((x.float() * blk.ffn_gate_inp_shexp["weight"]).sum(axis=-1) if hasattr(blk, "ffn_gate_inp_shexp") else None)
                   )
                   out_gpu_dep = Tensor(out_gpu.uop.after(log_store))
+                  if all_vram:
+                    return (out_gpu_dep, shexp), sh_gl
                   return (out_gpu_dep, shexp, out_ram), sh_gl
                 if hasattr(blk, "ffn_gate_inp_shexp"):
                   gl_use = sh_gl_pre.unsqueeze(-1) if sh_gl_pre is not None else (x.float() * blk.ffn_gate_inp_shexp["weight"]).sum(axis=-1, keepdim=True)
                   shexp = shexp * gl_use.sigmoid()
-                out_local = Tensor((out_gpu + shexp).contiguous().uop.after(log_store))
-                out = out_local + (out_ram.cast(dtypes.float32) if out_ram.dtype != dtypes.float32 else out_ram)
+                out_local = Tensor(out_gpu.uop.after(log_store)) + shexp
+                out = out_local if all_vram else (out_local + (out_ram.cast(dtypes.float32) if out_ram.dtype != dtypes.float32 else out_ram))
                 if out.ndim == x.ndim + 1:
                   out = out.sum(0)
                 return (out, None) if return_parts else out
-              out_local = Tensor(out_gpu.contiguous().uop.after(log_store))
-              out = out_local + out_ram
+              out_local = Tensor(out_gpu.uop.after(log_store))
+              out = out_local if all_vram else (out_local + out_ram)
               if out.ndim == x.ndim + 1:
                 out = out.sum(0)
               if blk.config.expert_latent_dim:
@@ -2394,9 +2434,9 @@ class ExclusiveMoECache:
       Tm = int(T) if isinstance(T, int) else int(sel_i32.max_shape[1])
       B_cur = int(sel_i32.shape[0])
       slots_cur = int(sel_i32.shape[2])
-      first_ram_proj = bank.ram_projs["gate_up"] if blk.config.expert_gate_up else bank.ram_projs["gate"]
       first_vram_proj = bank.vram_projs["gate_up"] if blk.config.expert_gate_up else bank.vram_projs["gate"]
-      use_grouped_ram = _can_grouped_bank_proj(first_ram_proj, B_cur, Tm, slots_cur, cl.num_experts, cl.ram_arch)
+      first_ram_proj = None if all_vram else (bank.ram_projs["gate_up"] if blk.config.expert_gate_up else bank.ram_projs["gate"])
+      use_grouped_ram = False if all_vram else _can_grouped_bank_proj(first_ram_proj, B_cur, Tm, slots_cur, cl.num_experts, cl.ram_arch)
       use_grouped_vram = _can_grouped_bank_proj(first_vram_proj, B_cur, Tm, slots_cur, cl.num_experts, cl.vram_arch)
 
       # Kick off cross-device copies to AMD:1 IMMEDIATELY before probs/log_store/bank_vram!
@@ -2408,15 +2448,15 @@ class ExclusiveMoECache:
         try:
           import rdna3_moe_kernels as _rk_pp
           if _rk_pp.RDNA3_WMMA_V3 and _rk_pp.is_standard_swiglu(blk.config):
-            if use_grouped_ram:
+            if use_grouped_ram and not all_vram:
               _rg, _ru, _rd = bank.ram_projs["gate"], bank.ram_projs["up"], bank.ram_projs["down"]
-              _use_v3_fp16_ram = (_is_exl3_qtype(_rg.ggml_type) and cl.ram_arch == 11) or _rk_pp.can_fused_wmma_prefill_layer(
+              _use_v3_fp16_ram = (_is_exl3_qtype(_rg.ggml_type) and cl.ram_arch in (11, 12)) or _rk_pp.can_fused_wmma_prefill_layer(
                 _rg.ggml_type, _ru.ggml_type, _rd.ggml_type, Tm, slots_cur,
                 _rg.out_features, _rg.in_features, cl.num_experts, cl.ram_arch, True, _rg.device,
               )
             if use_grouped_vram:
               _vg, _vu, _vd = bank.vram_projs["gate"], bank.vram_projs["up"], bank.vram_projs["down"]
-              _use_v3_fp16_vram = (_is_exl3_qtype(_vg.ggml_type) and cl.vram_arch == 11) or _rk_pp.can_fused_wmma_prefill_layer(
+              _use_v3_fp16_vram = (_is_exl3_qtype(_vg.ggml_type) and cl.vram_arch in (11, 12)) or _rk_pp.can_fused_wmma_prefill_layer(
                 _vg.ggml_type, _vu.ggml_type, _vd.ggml_type, Tm, slots_cur,
                 _vg.out_features, _vg.in_features, cl.num_experts, cl.vram_arch, True, _vg.device,
               )
@@ -2427,17 +2467,18 @@ class ExclusiveMoECache:
         h_f16 = (_h_src if _h_src.dtype == dtypes.float16 else _h_src.half()).contiguous()
       else:
         h_f16 = None
-      h_f32 = None if (_use_v3_fp16_ram and _use_v3_fp16_vram and rdev != x.device) else (h if h.dtype == dtypes.float32 else h.float()).contiguous()
+      h_f32 = None if ((_use_v3_fp16_vram and (all_vram or (_use_v3_fp16_ram and rdev != x.device)))) else (h if h.dtype == dtypes.float32 else h.float()).contiguous()
       h_gpu = h_f16 if _use_v3_fp16_vram else h_f32
-      if rdev != x.device:
-        h_r = (h_f16 if _use_v3_fp16_ram else h_f32).to(rdev)
-        if use_grouped_ram:
-          sel_i32_r = sel_i32.to(rdev)
+      if not all_vram:
+        if rdev != x.device:
+          h_r = (h_f16 if _use_v3_fp16_ram else h_f32).to(rdev)
+          if use_grouped_ram:
+            sel_i32_r = sel_i32.to(rdev)
+          else:
+            sel_ram = cl.slot_map_ram_tensor[sel_i32].contiguous()  # >=0 if in RAM, -1 if in VRAM
+            sel_r = sel_ram.to(rdev)  # Already contiguous int32; no redundant E_2_3_4 on AMD:1!
         else:
           sel_ram = cl.slot_map_ram_tensor[sel_i32].contiguous()  # >=0 if in RAM, -1 if in VRAM
-          sel_r = sel_ram.to(rdev)  # Already contiguous int32; no redundant E_2_3_4 on AMD:1!
-      else:
-        sel_ram = cl.slot_map_ram_tensor[sel_i32].contiguous()  # >=0 if in RAM, -1 if in VRAM
 
       probs = scores.gather(-1, sel_i32)
       if gating == ExpertGating.SOFTMAX_WEIGHT:
@@ -2464,7 +2505,7 @@ class ExclusiveMoECache:
       probs = _p_src.float().contiguous()
 
       def _proj_side(projs, sel_bank_t, sel_local_t, slot_map_t, h_in, probs_in, arch_s, luts_s, use_grp):
-        if not blk.config.expert_gate_up and _is_exl3_qtype(projs["gate"].ggml_type) and arch_s == 11:
+        if not blk.config.expert_gate_up and _is_exl3_qtype(projs["gate"].ggml_type) and arch_s in (11, 12):
           import rdna3_moe_kernels as _rk
           _g, _u, _d = projs["gate"], projs["up"], projs["down"]
           _is_apu = bool(_rk._is_apu_device(_g.device))
@@ -2540,35 +2581,36 @@ class ExclusiveMoECache:
         return ((sel_bank_t >= 0).unsqueeze(-1).where(d_out, 0.0) * probs_in.unsqueeze(-1)).sum(axis=-2)
 
       # Path 2: bank_ram on AMD:1 (55-60 GB/s DDR5, runs 100% concurrently with AMD:0 bank_vram + shexp!)
-      if rdev != x.device:
-        probs_r = probs.to(rdev)
-        if use_grouped_ram:
-          slot_map_ram_r = cl.slot_map_ram_rdev_tensor
-          if _use_v3_fp16_ram:
-            sel_r = slot_map_ram_r[sel_i32_r]
-            sel_local_ram_r = (sel_r >= 0).where(sel_i32_r, -1)
+      out_ram = None
+      if not all_vram:
+        if rdev != x.device:
+          probs_r = probs.to(rdev)
+          if use_grouped_ram:
+            slot_map_ram_r = cl.slot_map_ram_rdev_tensor
+            if _use_v3_fp16_ram:
+              sel_r = slot_map_ram_r[sel_i32_r]
+              sel_local_ram_r = (sel_r >= 0).where(sel_i32_r, -1)
+            else:
+              sel_r = slot_map_ram_r[sel_i32_r].contiguous()
+              sel_local_ram_r = (sel_r >= 0).where(sel_i32_r, -1).contiguous()
           else:
-            sel_r = slot_map_ram_r[sel_i32_r].contiguous()
-            sel_local_ram_r = (sel_r >= 0).where(sel_i32_r, -1).contiguous()
+            sel_local_ram_r = sel_r
+            slot_map_ram_r = cl.slot_map_ram_rdev_tensor
+          out_ram_r = _proj_side(
+            bank.ram_projs, sel_r, sel_local_ram_r, slot_map_ram_r, h_r, probs_r, cl.ram_arch, ram_luts, use_grouped_ram
+          )
+          if _EXCL_PREFILL_OUT_FP16 and use_grouped_ram and not is_decode:
+            out_ram = out_ram_r.half().to(x.device).cast(dtypes.float32)
+          else:
+            out_ram = out_ram_r.to(x.device)
         else:
-          sel_local_ram_r = sel_r
-          slot_map_ram_r = cl.slot_map_ram_rdev_tensor
-        out_ram_r = _proj_side(
-          bank.ram_projs, sel_r, sel_local_ram_r, slot_map_ram_r, h_r, probs_r, cl.ram_arch, ram_luts, use_grouped_ram
-        )
-        if _EXCL_PREFILL_OUT_FP16 and use_grouped_ram and not is_decode:
-          out_ram = out_ram_r.half().to(x.device).cast(dtypes.float32)
-        else:
-          out_ram = out_ram_r.to(x.device)
-      else:
-        sel_local_ram = (sel_ram >= 0).where(sel_i32, -1).contiguous() if use_grouped_ram else sel_ram
-        out_ram = _proj_side(
-          bank.ram_projs, sel_ram, sel_local_ram, cl.slot_map_ram_tensor, h_f16 if _use_v3_fp16_ram else h_f32, probs, cl.ram_arch, ram_luts, use_grouped_ram
-        )
+          sel_local_ram = (sel_ram >= 0).where(sel_i32, -1).contiguous() if use_grouped_ram else sel_ram
+          out_ram = _proj_side(
+            bank.ram_projs, sel_ram, sel_local_ram, cl.slot_map_ram_tensor, h_f16 if _use_v3_fp16_ram else h_f32, probs, cl.ram_arch, ram_luts, use_grouped_ram
+          )
 
-      # Path 1: AMD:0 VRAM bank (256 GB/s) + shared expert (shexp) computed STRICTLY AFTER all AMD:0->AMD:1 copies
-      # (h_r, sel_i32_r, probs_r) have launched, so AMD:1 starts route->gu->dn IMMEDIATELY in parallel!
-      if rdev != x.device and use_grouped_ram:
+      # Path 1: AMD:0 VRAM bank + shared expert (shexp)
+      if (not all_vram) and rdev != x.device and use_grouped_ram:
         sel_i32_after_ram = Tensor(sel_i32.uop.after(h_r.uop, sel_i32_r.uop, probs_r.uop))
         if _use_v3_fp16_vram and use_grouped_vram:
           sel_gpu = cl.slot_map_vram_tensor[sel_i32_after_ram]
@@ -2580,7 +2622,7 @@ class ExclusiveMoECache:
       else:
         sel_gpu = cl.slot_map_vram_tensor[sel_i32].contiguous()  # >=0 if in VRAM, -1 if in RAM
         sel_local_gpu = (sel_gpu >= 0).where(sel_i32, -1).contiguous() if use_grouped_vram else sel_gpu
-        sh_dep = (sel_i32_r.uop if use_grouped_ram else sel_r.uop) if rdev != x.device else sel_ram.uop
+        sh_dep = sel_gpu.uop if all_vram else ((sel_i32_r.uop if use_grouped_ram else sel_r.uop) if rdev != x.device else sel_ram.uop)
       out_gpu = _proj_side(
         bank.vram_projs, sel_gpu, sel_local_gpu, cl.slot_map_vram_tensor, h_gpu, probs, cl.vram_arch, vram_luts, use_grouped_vram
       )
@@ -2589,14 +2631,14 @@ class ExclusiveMoECache:
         shexp = blk.ffn_down_shexp(sh_act)
         if hasattr(blk, "ffn_gate_inp_shexp"):
           shexp = shexp * (x * blk.ffn_gate_inp_shexp["weight"]).sum(axis=-1, keepdim=True).sigmoid()
-        out_local = Tensor((out_gpu + shexp).contiguous().uop.after(log_store))
-        out = out_local + out_ram
+        out_local = Tensor(out_gpu.uop.after(log_store)) + shexp
+        out = out_local if all_vram else (out_local + out_ram)
         if out.ndim == x.ndim + 1:
           out = out.sum(0)
         return (out, None) if return_parts else out
 
-      out_local = Tensor(out_gpu.contiguous().uop.after(log_store))
-      out = out_local + out_ram
+      out_local = Tensor(out_gpu.uop.after(log_store))
+      out = out_local if all_vram else (out_local + out_ram)
       if out.ndim == x.ndim + 1:
         out = out.sum(0)
       if blk.config.expert_latent_dim:
@@ -3568,6 +3610,8 @@ class ExclusiveMoECache:
 
   def begin_step_async(self, *, force_swap: bool = False, as_decode: bool = False) -> Any:
     """Phase A (2c, right AFTER verify): ingest routes inline (~10 us) + submit async SDMA6/NVMe evictions now so they overlap 100% with rewind + commit + draft!"""
+    if self.is_all_vram:
+      return _ReadyFuture(ExclusiveStepStats(mode="all_vram"))
     if self._active_step_fut is not None or self._active_step_state is not None:
       self.finish_step_async()
     if self._c_use_ingest or self._async_swaps:
@@ -3629,6 +3673,8 @@ class ExclusiveMoECache:
 
   def finish_step_async(self) -> ExclusiveStepStats | None:
     """Phase B (2a', right BEFORE verify): commit already-completed SDMA6/NVMe swaps via uncontended ReBAR + slot_map flip (ZERO new SDMA6 submits before verify!)."""
+    if self.is_all_vram:
+      return None
     if self._active_step_state is not None:
       step_res, ready_cp, cp_fut, pre_submitted = self._active_step_state
       self._active_step_state = None
@@ -3685,6 +3731,8 @@ class ExclusiveMoECache:
     candidate misses in ~0.1 ms without swapping; then call `log_only=False` on the final chunk
     to execute ONE globally optimal swap pass across the entire prompt.
     """
+    if self.is_all_vram:
+      return ExclusiveStepStats(mode="all_vram")
     if self._active_step_fut is not None or self._active_step_state is not None:
       self.finish_step_async()
     st, misses_by_bank, is_prefill_mode, f_swap, step_counter = self._step_cpu_phase(

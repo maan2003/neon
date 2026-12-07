@@ -1890,11 +1890,8 @@ def _verify_trunk_fused_hc(
     if nxt_has_ple:
       # Next layer runs PLE before hc_attn.norm -> compute xs_next without fusing next norm
       if isinstance(ffn_outs, tuple):
-        if len(ffn_outs) == 3:
-          shexp_t = ffn_outs[1] * sh_gl.unsqueeze(-1).sigmoid() if sh_gl is not None else ffn_outs[1]
-          ffn_sum = ffn_outs[0] + shexp_t + ffn_outs[2]
-        else:
-          ffn_sum = ffn_outs[0] + ffn_outs[1]
+        shexp_t = ffn_outs[1] * sh_gl.unsqueeze(-1).sigmoid() if sh_gl is not None else ffn_outs[1]
+        ffn_sum = (ffn_outs[0] + shexp_t + ffn_outs[2]) if len(ffn_outs) == 3 else (ffn_outs[0] + shexp_t)
       else:
         ffn_sum = ffn_outs
       inj = di_f[:, :, blk.hc_ffn.low_rank : blk.hc_ffn.low_rank + blk.hc_ffn.count] * (1.0 / blk.hc_ffn.count)
@@ -1905,7 +1902,7 @@ def _verify_trunk_fused_hc(
       xs, xn = run_amd_hc_residual_rmsnorm(
         xs, ffn_outs, di_f, nxt_hc.norm.weight, nxt_hc.norm.eps,
         inject_off=blk.hc_ffn.low_rank, inject_scale=1.0 / blk.hc_ffn.count,
-        gated_out_idx=1 if (isinstance(ffn_outs, tuple) and len(ffn_outs) == 3 and sh_gl is not None) else -1,
+        gated_out_idx=1 if (isinstance(ffn_outs, tuple) and len(ffn_outs) >= 2 and sh_gl is not None) else -1,
         gate_logit=sh_gl,
       )
 

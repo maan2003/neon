@@ -46,6 +46,17 @@ def k2_tag(k2: int) -> str:
   return f"{k2 // 2}p5" if (k2 & 1) else f"{k2 // 2}"
 
 
+def is_rdna4_device(device: str | None) -> bool:
+  """Return True if `device` targets RDNA4 / gfx12 (e.g. Radeon AI PRO R9700 gfx1201)."""
+  if not isinstance(device, str):
+    return False
+  try:
+    tgt = str(Device[Device.canonicalize(device)].renderer.target).lower()
+    return ("gfx12" in tgt) or ("(12," in tgt)
+  except Exception:
+    return "gfx12" in device.lower()
+
+
 def trellis_u16_per_tile(K: int | float) -> int:
   return 8 * k_to_k2(K)
 
@@ -1041,9 +1052,10 @@ def exl3_dense_decode(
 def _gen_exl3_dense_wmma(
   K: int | float, out_features: int, in_features: int, n_tok: int, *,
   out_fp16: bool = False, nt: bool = False, m_tile: int = 64, dyn_tok: bool = False,
+  rdna4: bool = False,
 ) -> tuple[str, tuple[int, int, int], tuple[int, int, int], str]:
   """
-  Pipelined RDNA3 WMMA 16x16x16 Dense EXL3 Prefill (M_TILE=64 or 32, N_TILE=128 = 8 waves x 16 cols):
+  Pipelined RDNA3/RDNA4 WMMA 16x16x16 Dense EXL3 Prefill (M_TILE=64 or 32, N_TILE=128 = 8 waves x 16 cols):
     - 2-stage software prefetching (cur/nxt via exl3_load_raw/exl3_decode_raw) overlaps global trellis loads
       with mul1 decode + 4x WMMA (M_TILE=64 -> 2x fewer trellis reads & decodes, V<=80, 0B spills, EFF=32/32!).
     - Optional `dyn_tok=True`: takes trailing `int n_tok_real` arg for dynamic Y-grid + OOB-safe load/store!
@@ -1061,7 +1073,8 @@ def _gen_exl3_dense_wmma(
   out_t = "half" if out_fp16 else "float"
   mtag = "_m64" if m_tile == 64 else ""
   dtag = "_dyn" if dyn_tok else ""
-  kname = f"rdna3_exl3_wmma_t{n_tok}{mtag}_k{k2_tag(k2)}_o{out_features}_i{in_features}_{'f16' if out_fp16 else 'f32'}{'_nt' if nt else ''}{dtag}"
+  arch_pfx = "rdna4" if rdna4 else "rdna3"
+  kname = f"{arch_pfx}_exl3_wmma_t{n_tok}{mtag}_k{k2_tag(k2)}_o{out_features}_i{in_features}_{'f16' if out_fp16 else 'f32'}{'_nt' if nt else ''}{dtag}"
 
   if out_fp16:
     ep_store = f"""h2_t* dp = (h2_t*)(out + (size_t)(m_sub + row) * {out_features}u + col_base + lane * 4);
@@ -1103,13 +1116,18 @@ def _gen_exl3_dense_wmma(
     ep_guard_open = ""
     ep_guard_close = ""
 
+  frag_t = "half8" if rdna4 else "half16"
+  k_sub_off = "half_w * 8" if rdna4 else "0"
+  wmma_op = "__builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12" if rdna4 else "WMMA_F16_F32"
+  y_row_expr = "half_w * 8 + j" if rdna4 else "j * 2 + half_w"
+
   acc_decls = "\n".join(f"  float8 c{s}_acc = {{0,0,0,0,0,0,0,0}};" for s in range(n_subs))
   wmma_a_loads = "\n".join(
-    f"    half16 a{s}_frag = *((const half16*)(&smem.main.a_lds[{s * 16} + lane16][0])); \\"
+    f"    {frag_t} a{s}_frag = *((const {frag_t}*)(&smem.main.a_lds[{s * 16} + lane16][{k_sub_off}])); \\"
     for s in range(n_subs)
   )
   wmma_ops = "\n".join(
-    f"    c{s}_acc = WMMA_F16_F32(a{s}_frag, b_frag, c{s}_acc); \\"
+    f"    c{s}_acc = {wmma_op}(a{s}_frag, b_frag, c{s}_acc); \\"
     for s in range(n_subs)
   )
   if n_subs == 4:
@@ -1162,7 +1180,7 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 256))) {kname}(
     b1[r0_h2]     = w[2]; \\
     b1[r0_h2 + 4] = w[3]; \\
     WG_BARRIER(); \\
-    half16 b_frag = *((const half16*)(&smem.main.b_lds[wave][lane16][0])); \\
+    {frag_t} b_frag = *((const {frag_t}*)(&smem.main.b_lds[wave][lane16][{k_sub_off}])); \\
 {wmma_a_loads}
 {wmma_ops}
     WG_BARRIER(); \\
@@ -1194,7 +1212,7 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 256))) {kname}(
     float8 acc = {acc_sel};
     #pragma unroll
     for (int j = 0; j < 8; j++) {{
-      smem.y_lds[j * 2 + half_w][wave * 16 + lane16] = acc[j];
+      smem.y_lds[{y_row_expr}][wave * 16 + lane16] = acc[j];
     }}
     WG_BARRIER();
     int m_sub = m_base + sub * 16;
@@ -1230,6 +1248,7 @@ def exl3_dense_prefill_wmma(
   """
   dev = trellis.device
   assert isinstance(dev, str)
+  rdna4 = is_rdna4_device(dev)
   n_tok = int(x.numel()) // in_features
   assert int(x.numel()) == n_tok * in_features and n_tok % 32 == 0
   in_fp16 = (x.dtype == dtypes.float16)
@@ -1249,7 +1268,7 @@ def exl3_dense_prefill_wmma(
       (x_flat, suh), (tr_uop,),
     )
     w_src, _, w_ls, w_kn = _gen_exl3_dense_wmma(
-      K, out_features, in_features, n_tok, out_fp16=out_fp16, nt=nt, m_tile=m_tile, dyn_tok=True,
+      K, out_features, in_features, n_tok, out_fp16=out_fp16, nt=nt, m_tile=m_tile, dyn_tok=True, rdna4=rdna4,
     )
     w_gs_dyn = lambda bp, _nx=out_features // 128, _mt=m_tile: (_nx, (bp[-1] + (_mt - 1)) // _mt, 1)
     out = _launch_hip_dyn(
@@ -1260,7 +1279,7 @@ def exl3_dense_prefill_wmma(
     h_src, h_gs, h_ls, h_kn = _gen_exl3_had128_suh(n_tok, in_features, in_fp16=in_fp16)
     x_rot = _launch_hip((n_tok, in_features), dtypes.float16, dev, h_kn, h_src, h_gs, h_ls, x_flat, suh)
     w_src, w_gs, w_ls, w_kn = _gen_exl3_dense_wmma(
-      K, out_features, in_features, n_tok, out_fp16=out_fp16, nt=nt, m_tile=m_tile,
+      K, out_features, in_features, n_tok, out_fp16=out_fp16, nt=nt, m_tile=m_tile, rdna4=rdna4,
     )
     out = _launch_hip((n_tok, out_features), out_dt, dev, w_kn, w_src, w_gs, w_ls, trellis, x_rot, svh)
   return out.reshape(1, n_tok, out_features)
@@ -1836,8 +1855,9 @@ def _gen_exl3_moe_gu_wmma(
   K: int | float, n_slots: int, max_tiles: int, *,
   out_features: int = 512, in_features: int = 2048,
   in_fp16: bool = True, nt: bool = False, m_tile: int = 16,
+  rdna4: bool = False,
 ) -> tuple[str, tuple[int, int, int], tuple[int, int, int], str]:
-  """Fused EXL3 MoE GU+SwiGLU WMMA 16x16x16 Prefill (m_tile in {16, 32}, locked [trellis | suh | svh] slot ABI).
+  """Fused EXL3 MoE GU+SwiGLU WMMA 16x16x16 Prefill (m_tile in {16, 32, 64}, RDNA3 & RDNA4, locked [trellis | suh | svh] slot ABI).
 
   When `m_tile == 32`: sequential `W_gate` then sequential `W_up` (2-stage software prefetch via `exl3_load_raw`),
   `12,928 B` LDS (+62.5% occ vs m_tile=16), `V<=81`, `priv=0B / sp=0`, exact FP32 SwiGLU epilogue (1 single
@@ -1857,7 +1877,17 @@ def _gen_exl3_moe_gu_wmma(
   slot_bytes = svh_off + out_features * 2
   in_t = "half" if in_fp16 else "float"
   mtag = f"_m{m_tile}" if m_tile in (32, 64) else ""
-  kname = f"rdna3_exl3_moe_gu_wmma{mtag}_k{k2_tag(k2)}_s{n_slots}_mt{max_tiles}{'_nt' if nt else ''}_{'if16' if in_fp16 else 'if32'}"
+  arch_pfx = "rdna4" if rdna4 else "rdna3"
+  kname = f"{arch_pfx}_exl3_moe_gu_wmma{mtag}_k{k2_tag(k2)}_s{n_slots}_mt{max_tiles}{'_nt' if nt else ''}_{'if16' if in_fp16 else 'if32'}"
+  frag_t = "half8" if rdna4 else "half16"
+  k_sub_off = "half_w * 8" if rdna4 else "0"
+  wmma_op = "__builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12" if rdna4 else "WMMA_F16_F32"
+  y_row_expr = "half_w * 8 + j" if rdna4 else "j * 2 + half_w"
+  swiz_load_def = (
+    "#define LOAD_SWIZ_H16(XBUF, ROW, KT) (*((const half8*)(&(XBUF)[(ROW)][(((KT) ^ ((ROW) & 7)) << 4) + (half_w << 3)])))"
+    if rdna4
+    else "#define LOAD_SWIZ_H16(XBUF, ROW, KT) (*((const half16*)(&(XBUF)[(ROW)][((KT) ^ ((ROW) & 7)) << 4])))"
+  )
 
   if m_tile in (32, 64):
     if in_fp16:
@@ -1887,10 +1917,10 @@ def _gen_exl3_moe_gu_wmma(
     h2_t* b1 = (h2_t*)(&smem.main.b_lds[wave][c0 + 8][0]); \\
     b0[r0_h2] = w[0]; b0[r0_h2 + 4] = w[1]; b1[r0_h2] = w[2]; b1[r0_h2 + 4] = w[3]; \\
     __builtin_amdgcn_wave_barrier(); \\
-    half16 bf = *((const half16*)(&smem.main.b_lds[wave][lane16][0])); \\
-    A0 = WMMA_F16_F32(LOAD_SWIZ_H16(smem.main.xrot, lane16, KT), bf, A0); \\
+    {frag_t} bf = *((const {frag_t}*)(&smem.main.b_lds[wave][lane16][{k_sub_off}])); \\
+    A0 = {wmma_op}(LOAD_SWIZ_H16(smem.main.xrot, lane16, KT), bf, A0); \\
     __builtin_amdgcn_sched_barrier(0); \\
-    A1 = WMMA_F16_F32(LOAD_SWIZ_H16(smem.main.xrot, 16 + lane16, KT), bf, A1); \\
+    A1 = {wmma_op}(LOAD_SWIZ_H16(smem.main.xrot, 16 + lane16, KT), bf, A1); \\
   }} while (0)
 
   #define LOAD_XROT_4(SUH_P, K_OFF) do {{ \\
@@ -1984,7 +2014,7 @@ def _gen_exl3_moe_gu_wmma(
   for (int sub = 0; sub < 2; sub++) {{
     float8 ag = (sub == 0) ? cg0 : cg1;
     #pragma unroll
-    for (int j = 0; j < 8; j++) smem.y_lds[j * 2 + half_w][wave * 16 + lane16] = ag[j];
+    for (int j = 0; j < 8; j++) smem.y_lds[{y_row_expr}][wave * 16 + lane16] = ag[j];
     WG_BARRIER();
     float g0a[2], g1a[2], g2a[2], g3a[2];
     #pragma unroll
@@ -2000,7 +2030,7 @@ def _gen_exl3_moe_gu_wmma(
     WG_BARRIER();
     float8 au = (sub == 0) ? cu0 : cu1;
     #pragma unroll
-    for (int j = 0; j < 8; j++) smem.y_lds[j * 2 + half_w][wave * 16 + lane16] = au[j];
+    for (int j = 0; j < 8; j++) smem.y_lds[{y_row_expr}][wave * 16 + lane16] = au[j];
     WG_BARRIER();
     #pragma unroll
     for (int r = 0; r < 2; r++) {{
@@ -2031,14 +2061,14 @@ def _gen_exl3_moe_gu_wmma(
     h2_t* b1 = (h2_t*)(&smem.main.b_lds[wave][c0 + 8][0]); \\
     b0[r0_h2] = w[0]; b0[r0_h2 + 4] = w[1]; b1[r0_h2] = w[2]; b1[r0_h2 + 4] = w[3]; \\
     __builtin_amdgcn_wave_barrier(); \\
-    half16 bf = *((const half16*)(&smem.main.b_lds[wave][lane16][0])); \\
-    A0 = WMMA_F16_F32(LOAD_SWIZ_H16(smem.main.xrot, lane16, KT), bf, A0); \\
+    {frag_t} bf = *((const {frag_t}*)(&smem.main.b_lds[wave][lane16][{k_sub_off}])); \\
+    A0 = {wmma_op}(LOAD_SWIZ_H16(smem.main.xrot, lane16, KT), bf, A0); \\
     __builtin_amdgcn_sched_barrier(0); \\
-    A1 = WMMA_F16_F32(LOAD_SWIZ_H16(smem.main.xrot, 16 + lane16, KT), bf, A1); \\
+    A1 = {wmma_op}(LOAD_SWIZ_H16(smem.main.xrot, 16 + lane16, KT), bf, A1); \\
     __builtin_amdgcn_sched_barrier(0); \\
-    A2 = WMMA_F16_F32(LOAD_SWIZ_H16(smem.main.xrot, 32 + lane16, KT), bf, A2); \\
+    A2 = {wmma_op}(LOAD_SWIZ_H16(smem.main.xrot, 32 + lane16, KT), bf, A2); \\
     __builtin_amdgcn_sched_barrier(0); \\
-    A3 = WMMA_F16_F32(LOAD_SWIZ_H16(smem.main.xrot, 48 + lane16, KT), bf, A3); \\
+    A3 = {wmma_op}(LOAD_SWIZ_H16(smem.main.xrot, 48 + lane16, KT), bf, A3); \\
   }} while (0)
 
   #define LOAD_XROT_M64(SUH_P, K_OFF) do {{ \\
@@ -2109,7 +2139,7 @@ def _gen_exl3_moe_gu_wmma(
     for (int sub = 0; sub < n_subs; sub++) {{
       float8 ag = (sub == 0) ? c0_g : ((sub == 1) ? c1_g : ((sub == 2) ? c2_g : c3_g));
       #pragma unroll
-      for (int j = 0; j < 8; j++) smem.y_lds[j * 2 + half_w][wave * 16 + lane16] = ag[j];
+      for (int j = 0; j < 8; j++) smem.y_lds[{y_row_expr}][wave * 16 + lane16] = ag[j];
       WG_BARRIER();
       #pragma unroll
       for (int r = 0; r < 2; r++) {{
@@ -2152,7 +2182,7 @@ def _gen_exl3_moe_gu_wmma(
     for (int sub = 0; sub < n_subs; sub++) {{
       float8 au = (sub == 0) ? c0_u : ((sub == 1) ? c1_u : ((sub == 2) ? c2_u : c3_u));
       #pragma unroll
-      for (int j = 0; j < 8; j++) smem.y_lds[j * 2 + half_w][wave * 16 + lane16] = au[j];
+      for (int j = 0; j < 8; j++) smem.y_lds[{y_row_expr}][wave * 16 + lane16] = au[j];
       WG_BARRIER();
       #pragma unroll
       for (int r = 0; r < 2; r++) {{
@@ -2226,7 +2256,7 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 256), {wpe})) {knam
   int r0_h2    = lane & 3;
   int c0       = lane >> 2;
 
-  #define LOAD_SWIZ_H16(XBUF, ROW, KT) (*((const half16*)(&(XBUF)[(ROW)][((KT) ^ ((ROW) & 7)) << 4])))
+  {swiz_load_def}
 
   // Fast Path B (t_cnt <= 16): single batched x-load + interleaved 4-in-flight g0,u0,g1,u1 (vmcnt(3/2), 100% FP32 SwiGLU!)
   if (t_cnt <= 16) {{
@@ -2288,9 +2318,9 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 256), {wpe})) {knam
         h2_t* b1 = (h2_t*)(&smem.p16.b_lds[wave][c0 + 8][0]); \\
         b0[r0_h2] = w[0]; b0[r0_h2 + 4] = w[1]; b1[r0_h2] = w[2]; b1[r0_h2 + 4] = w[3]; \\
         __builtin_amdgcn_wave_barrier(); \\
-        half16 bf = *((const half16*)(&smem.p16.b_lds[wave][lane16][0])); \\
-        half16 af = LOAD_SWIZ_H16(XBUF, lane16, KT); \\
-        ACC = WMMA_F16_F32(af, bf, ACC); \\
+        {frag_t} bf = *((const {frag_t}*)(&smem.p16.b_lds[wave][lane16][{k_sub_off}])); \\
+        {frag_t} af = LOAD_SWIZ_H16(XBUF, lane16, KT); \\
+        ACC = {wmma_op}(af, bf, ACC); \\
       }} while (0)
       Exl3Raw g0 = exl3_load_raw(gp, meta, lane); gp += {row_stride_u32}u;
       Exl3Raw u0 = exl3_load_raw(up, meta, lane); up += {row_stride_u32}u;
@@ -2328,7 +2358,7 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 256), {wpe})) {knam
     float vg0 = (float)svg[0], vg1 = (float)svg[1], vg2 = (float)svg[2], vg3 = (float)svg[3];
     float vu0 = (float)svu[0], vu1 = (float)svu[1], vu2 = (float)svu[2], vu3 = (float)svu[3];
     #pragma unroll
-    for (int j = 0; j < 8; j++) smem.y_lds[j * 2 + half_w][wave * 16 + lane16] = cg0[j];
+    for (int j = 0; j < 8; j++) smem.y_lds[{y_row_expr}][wave * 16 + lane16] = cg0[j];
     WG_BARRIER();
     float g0a[2], g1a[2], g2a[2], g3a[2];
     #pragma unroll
@@ -2342,7 +2372,7 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 256), {wpe})) {knam
     }}
     WG_BARRIER();
     #pragma unroll
-    for (int j = 0; j < 8; j++) smem.y_lds[j * 2 + half_w][wave * 16 + lane16] = cu0[j];
+    for (int j = 0; j < 8; j++) smem.y_lds[{y_row_expr}][wave * 16 + lane16] = cu0[j];
     WG_BARRIER();
     #pragma unroll
     for (int r = 0; r < 2; r++) {{
@@ -2458,16 +2488,16 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 256))) {kname}(
       h2_t* b1 = (h2_t*)(&smem.main.b_lds[wave][c0 + 8][0]);
       b0[r0_h2] = w[0]; b0[r0_h2 + 4] = w[1]; b1[r0_h2] = w[2]; b1[r0_h2 + 4] = w[3];
       __builtin_amdgcn_wave_barrier();
-      half16 bg = *((const half16*)(&smem.main.b_lds[wave][lane16][0]));
-      half16 ag = *((const half16*)(&smem.main.xg[lane16][kt * 16]));
-      cg = WMMA_F16_F32(ag, bg, cg);
+      {frag_t} bg = *((const {frag_t}*)(&smem.main.b_lds[wave][lane16][{k_sub_off}]));
+      {frag_t} ag = *((const {frag_t}*)(&smem.main.xg[lane16][kt * 16 + {k_sub_off}]));
+      cg = {wmma_op}(ag, bg, cg);
 
       exl3_dq8_tile(up, meta, lane, w);
       b0[r0_h2] = w[0]; b0[r0_h2 + 4] = w[1]; b1[r0_h2] = w[2]; b1[r0_h2 + 4] = w[3];
       __builtin_amdgcn_wave_barrier();
-      half16 bu = *((const half16*)(&smem.main.b_lds[wave][lane16][0]));
-      half16 au = *((const half16*)(&smem.main.xu[lane16][kt * 16]));
-      cu = WMMA_F16_F32(au, bu, cu);
+      {frag_t} bu = *((const {frag_t}*)(&smem.main.b_lds[wave][lane16][{k_sub_off}]));
+      {frag_t} au = *((const {frag_t}*)(&smem.main.xu[lane16][kt * 16 + {k_sub_off}]));
+      cu = {wmma_op}(au, bu, cu);
 
       gp += {row_stride_u32}u;
       up += {row_stride_u32}u;
@@ -2477,8 +2507,8 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 256))) {kname}(
 
   #pragma unroll
   for (int j = 0; j < 8; j++) {{
-    smem.ep.yg[j * 2 + half_w][wave * 16 + lane16] = cg[j];
-    smem.ep.yu[j * 2 + half_w][wave * 16 + lane16] = cu[j];
+    smem.ep.yg[{y_row_expr}][wave * 16 + lane16] = cg[j];
+    smem.ep.yu[{y_row_expr}][wave * 16 + lane16] = cu[j];
   }}
   WG_BARRIER();
 
@@ -2514,8 +2544,9 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 256))) {kname}(
 def _gen_exl3_moe_dn_wmma(
   K: int | float, n_slots: int, max_tiles: int, *,
   out_features: int = 2048, in_features: int = 512, nt: bool = False, m_tile: int = 16,
+  rdna4: bool = False,
 ) -> tuple[str, tuple[int, int, int], tuple[int, int, int], str]:
-  """Fused EXL3 MoE Down+Probs+AtomicAdd WMMA 16x16x16 Prefill (m_tile in {16, 32}, locked slot ABI)."""
+  """Fused EXL3 MoE Down+Probs+AtomicAdd WMMA 16x16x16 Prefill (m_tile in {16, 32, 64}, RDNA3 & RDNA4, locked slot ABI)."""
   k2 = k_to_k2(K)
   assert m_tile in (16, 32, 64), f"unsupported m_tile={m_tile}"
   assert out_features == 2048 and in_features == 512
@@ -2529,7 +2560,22 @@ def _gen_exl3_moe_dn_wmma(
   svh_off = trellis_bytes + in_features * 2
   slot_bytes = svh_off + out_features * 2
   mtag = f"_m{m_tile}" if m_tile in (32, 64) else ""
-  kname = f"rdna3_exl3_moe_dn_wmma{mtag}_k{k2_tag(k2)}_s{n_slots}_mt{max_tiles}{'_nt' if nt else ''}"
+  arch_pfx = "rdna4" if rdna4 else "rdna3"
+  kname = f"{arch_pfx}_exl3_moe_dn_wmma{mtag}_k{k2_tag(k2)}_s{n_slots}_mt{max_tiles}{'_nt' if nt else ''}"
+  frag_t = "half8" if rdna4 else "half16"
+  k_sub_off = "half_w * 8" if rdna4 else "0"
+  wmma_op = "__builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12" if rdna4 else "WMMA_F16_F32"
+  y_row_expr = "half_w * 8 + j" if rdna4 else "j * 2 + half_w"
+  swiz_xa_def = (
+    "#define LOAD_SWIZ_XA(ROW, KT) (*((const half8*)(&smem.main.xa[(ROW)][(((KT) ^ ((ROW) & 7)) << 4) + (half_w << 3)])))"
+    if rdna4
+    else "#define LOAD_SWIZ_XA(ROW, KT) (*((const half16*)(&smem.main.xa[(ROW)][((KT) ^ ((ROW) & 7)) << 4])))"
+  )
+  p16_af_expr = (
+    "(*((const half8*)(&smem.p16.xa[lane16][(((KT) ^ (lane16 & 7)) << 4) + (half_w << 3)])))"
+    if rdna4
+    else "(*((const half16*)(&smem.p16.xa[lane16][((KT) ^ (lane16 & 7)) << 4])))"
+  )
 
   if m_tile in (32, 64):
     wpe = "amdgpu_waves_per_eu(10, 10)"
@@ -2549,10 +2595,10 @@ def _gen_exl3_moe_dn_wmma(
         "  float8 cd2 = {0,0,0,0,0,0,0,0}, cd3 = {0,0,0,0,0,0,0,0};\n"
         "  int n_subs = WAVE_UNIFORM((t_cnt + 15) >> 4);"
       )
-      hi_wmma_extra = """\n    __builtin_amdgcn_sched_barrier(0); \\
-    cd2 = WMMA_F16_F32(LOAD_SWIZ_XA(32 + lane16, KT), bd, cd2); \\
+      hi_wmma_extra = f"""\n    __builtin_amdgcn_sched_barrier(0); \\
+    cd2 = {wmma_op}(LOAD_SWIZ_XA(32 + lane16, KT), bd, cd2); \\
     __builtin_amdgcn_sched_barrier(0); \\
-    cd3 = WMMA_F16_F32(LOAD_SWIZ_XA(48 + lane16, KT), bd, cd3); \\"""
+    cd3 = {wmma_op}(LOAD_SWIZ_XA(48 + lane16, KT), bd, cd3); \\"""
       hi_acc_sel = "(sub == 0) ? cd0 : ((sub == 1) ? cd1 : ((sub == 2) ? cd2 : cd3))"
 
     # Keep `_nt` in `kname` for ABI/hotpatch matching, disable `slc dlc` (`nt=False`) to eliminate
@@ -2622,9 +2668,9 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 256), {wpe})) {knam
       h2_t* b1 = (h2_t*)(&smem.p16.b_lds[wave][c0 + 8][0]); \\
       b0[r0_h2] = w[0]; b0[r0_h2 + 4] = w[1]; b1[r0_h2] = w[2]; b1[r0_h2 + 4] = w[3]; \\
       __builtin_amdgcn_wave_barrier(); \\
-      half16 bd = *((const half16*)(&smem.p16.b_lds[wave][lane16][0])); \\
-      half16 af = *((const half16*)(&smem.p16.xa[lane16][((KT) ^ (lane16 & 7)) << 4])); \\
-      cd0 = WMMA_F16_F32(af, bd, cd0); \\
+      {frag_t} bd = *((const {frag_t}*)(&smem.p16.b_lds[wave][lane16][{k_sub_off}])); \\
+      {frag_t} af = {p16_af_expr}; \\
+      cd0 = {wmma_op}(af, bd, cd0); \\
     }} while (0)
     #pragma nounroll
     for (int kb2 = 0; kb2 < 2; kb2++) {{
@@ -2681,7 +2727,7 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 256), {wpe})) {knam
     half4 svdr = *((const half4*)svd);
     float v0 = (float)svdr[0], v1 = (float)svdr[1], v2 = (float)svdr[2], v3 = (float)svdr[3];
     #pragma unroll
-    for (int j = 0; j < 8; j++) smem.y_lds[j * 2 + half_w][wave * 16 + lane16] = cd0[j];
+    for (int j = 0; j < 8; j++) smem.y_lds[{y_row_expr}][wave * 16 + lane16] = cd0[j];
     WG_BARRIER();
     #pragma unroll
     for (int r = 0; r < 2; r++) {{
@@ -2706,7 +2752,7 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 256), {wpe})) {knam
   // Path B (17 <= t_cnt <= {m_tile}): batched half4 act-load + r0/r1/r2 3-ahead (vmcnt(2), ZERO vmcnt(0)!)
 {hi_acc_decls}
 
-  #define LOAD_SWIZ_XA(ROW, KT) (*((const half16*)(&smem.main.xa[(ROW)][((KT) ^ ((ROW) & 7)) << 4])))
+  {swiz_xa_def}
 
   #define M32_DN_STEP(CUR_R, KT) do {{ \\
     h2_t w[4]; exl3_decode_raw((CUR_R), meta, w); \\
@@ -2714,10 +2760,10 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 256), {wpe})) {knam
     h2_t* b1 = (h2_t*)(&smem.main.b_lds[wave][c0 + 8][0]); \\
     b0[r0_h2] = w[0]; b0[r0_h2 + 4] = w[1]; b1[r0_h2] = w[2]; b1[r0_h2 + 4] = w[3]; \\
     __builtin_amdgcn_wave_barrier(); \\
-    half16 bd = *((const half16*)(&smem.main.b_lds[wave][lane16][0])); \\
-    cd0 = WMMA_F16_F32(LOAD_SWIZ_XA(lane16, KT), bd, cd0); \\
+    {frag_t} bd = *((const {frag_t}*)(&smem.main.b_lds[wave][lane16][{k_sub_off}])); \\
+    cd0 = {wmma_op}(LOAD_SWIZ_XA(lane16, KT), bd, cd0); \\
     __builtin_amdgcn_sched_barrier(0); \\
-    cd1 = WMMA_F16_F32(LOAD_SWIZ_XA(16 + lane16, KT), bd, cd1); \\{hi_wmma_extra}
+    cd1 = {wmma_op}(LOAD_SWIZ_XA(16 + lane16, KT), bd, cd1); \\{hi_wmma_extra}
   }} while (0)
 
   #pragma nounroll
@@ -2778,7 +2824,7 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 256), {wpe})) {knam
   for (int sub = 0; sub < n_subs; sub++) {{
     float8 acc = {hi_acc_sel};
     #pragma unroll
-    for (int j = 0; j < 8; j++) smem.y_lds[j * 2 + half_w][wave * 16 + lane16] = acc[j];
+    for (int j = 0; j < 8; j++) smem.y_lds[{y_row_expr}][wave * 16 + lane16] = acc[j];
     WG_BARRIER();
     #pragma unroll
     for (int r = 0; r < 2; r++) {{
@@ -2879,9 +2925,9 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 256))) {kname}(
       h2_t* b1 = (h2_t*)(&smem.main.b_lds[wave][c0 + 8][0]);
       b0[r0_h2] = w[0]; b0[r0_h2 + 4] = w[1]; b1[r0_h2] = w[2]; b1[r0_h2 + 4] = w[3];
       __builtin_amdgcn_wave_barrier();
-      half16 bd = *((const half16*)(&smem.main.b_lds[wave][lane16][0]));
-      half16 ad = *((const half16*)(&smem.main.xa[lane16][kt * 16]));
-      cd = WMMA_F16_F32(ad, bd, cd);
+      {frag_t} bd = *((const {frag_t}*)(&smem.main.b_lds[wave][lane16][{k_sub_off}]));
+      {frag_t} ad = *((const {frag_t}*)(&smem.main.xa[lane16][kt * 16 + {k_sub_off}]));
+      cd = {wmma_op}(ad, bd, cd);
       dp += {row_stride_u32}u;
     }}
     WG_BARRIER();
@@ -2889,7 +2935,7 @@ GLOBAL_FN void __attribute__((amdgpu_flat_work_group_size(1, 256))) {kname}(
 
   #pragma unroll
   for (int j = 0; j < 8; j++) {{
-    smem.y_lds[j * 2 + half_w][wave * 16 + lane16] = cd[j];
+    smem.y_lds[{y_row_expr}][wave * 16 + lane16] = cd[j];
   }}
   WG_BARRIER();
 

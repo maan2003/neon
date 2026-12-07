@@ -1488,6 +1488,17 @@ extern "C" QSA_GLOBAL void QSA_LAUNCH_BOUNDS(256) {fn_name}(
 
 
 
+def _is_rdna4_device(device: str | None) -> bool:
+  if not isinstance(device, str):
+    return False
+  try:
+    from tinygrad import Device
+    tgt = str(Device[Device.canonicalize(device)].renderer.target).lower()
+    return ("gfx12" in tgt) or ("(12," in tgt)
+  except Exception:
+    return "gfx12" in device.lower()
+
+
 @functools.lru_cache(maxsize=64)
 def render_sparse_prefill_wmma_hip(
   *,
@@ -1502,8 +1513,9 @@ def render_sparse_prefill_wmma_hip(
   kv_q8: bool = False,
   dense_mode: bool = False,
   fn_name: str | None = None,
+  rdna4: bool = False,
 ) -> str:
-  """Generate RDNA3 Wave32 FP16 WMMA sparse/dense prefill FlashAttention kernel (V=128, 16/32 occ, 0/0 spills!)."""
+  """Generate RDNA3/RDNA4 Wave32 FP16 WMMA sparse/dense prefill FlashAttention kernel (V=128, 16/32 occ, 0/0 spills!)."""
   assert H % H_KV == 0
   G = H // H_KV
   assert G == 8 and D == 256, f"WMMA sparse prefill requires G=8, D=256 (got G={G}, D={D})"
@@ -1511,13 +1523,26 @@ def render_sparse_prefill_wmma_hip(
   sink_tag = "sink" if has_sink else "nosink"
   q8_tag = "_q8" if kv_q8 else ""
   mode_tag = "dn" if dense_mode else "sp"
+  arch_pfx = "rdna4" if rdna4 else "rdna3"
   if fn_name is None:
-    fn_name = f"rdna3_qsa_{mode_tag}_prefill_wmma_{sink_tag}_B{B}_H{H}_HKV{H_KV}_TM{T_max}_D{D}_N{N_phys}_P{P}{q8_tag}"
+    fn_name = f"{arch_pfx}_qsa_{mode_tag}_prefill_wmma_{sink_tag}_B{B}_H{H}_HKV{H_KV}_TM{T_max}_D{D}_N{N_phys}_P{P}{q8_tag}"
+
+  wmma_macro = (
+    "#define QSA_WMMA(a, b, c) __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12((a), (b), (c))"
+    if rdna4
+    else "#define QSA_WMMA(a, b, c) __builtin_amdgcn_wmma_f32_16x16x16_f16_w32((a), (b), (c))"
+  )
+  frag_t = "half8" if rdna4 else "half16"
+  frag_load_t = "half8" if rdna4 else "half16_a16"
+  frag_zero = "{0,0,0,0,0,0,0,0}" if rdna4 else "{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}"
+  k_sub_off = " + half_w * 8" if rdna4 else ""
+  s_red_row = "half_w * 8 + j" if rdna4 else "j * 2 + half_w"
 
   softmax_blocks = []
   for j in range(8):
+    q_row_expr = f"half_w * 8 + {j}" if rdna4 else f"{j * 2} + half_w"
     softmax_blocks.append(f"""      {{
-        const int q_row = {j * 2} + half_w;
+        const int q_row = {q_row_expr};
         const int t_loc = q_row >> 3;
         const bool valid_kv = (t_loc < t_cnt) && (((kv_mask >> t_loc) & 1) != 0) && (kv_pos <= (sp_safe + t_base + t_loc));
         float sv = kNegInf;
@@ -1554,8 +1579,9 @@ def render_sparse_prefill_wmma_hip(
 
   epi_blocks = []
   for j in range(8):
+    q_row_expr = f"half_w * 8 + {j}" if rdna4 else f"{j * 2} + half_w"
     epi_blocks.append(f"""  {{
-    const int q_row = {j * 2} + half_w;
+    const int q_row = {q_row_expr};
     const int t_loc = q_row >> 3;
     const int g_loc = q_row & 7;
     if (t_loc < t_cnt) {{
@@ -1635,7 +1661,7 @@ extern "C" __attribute__((device, const)) size_t __ockl_get_group_id(unsigned in
 #define QSA_DEVICE __attribute__((device))
 #define QSA_LAUNCH_BOUNDS(n) __attribute__((amdgpu_flat_work_group_size(1, n)))
 #define QSA_SHARED __attribute__((shared, aligned(16)))
-#define QSA_WMMA(a, b, c) __builtin_amdgcn_wmma_f32_16x16x16_f16_w32((a), (b), (c))
+{wmma_macro}
 static inline QSA_DEVICE int qsa_tid() {{ return (int)__ockl_get_local_id(0); }}
 static inline QSA_DEVICE int qsa_bid_x() {{ return (int)__ockl_get_group_id(0); }}
 static inline QSA_DEVICE int qsa_bid_y() {{ return (int)__ockl_get_group_id(1); }}
@@ -1708,16 +1734,16 @@ extern "C" QSA_GLOBAL void QSA_LAUNCH_BOUNDS(256) {fn_name}(
   QSA_SHARED QsaPoolMask s_q_pm[256];
   QSA_SHARED int s_warp[8];
 
-  half16 q_reg0 = {{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}};
-  half16 q_reg1 = {{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}};
+  {frag_t} q_reg0 = {frag_zero};
+  {frag_t} q_reg1 = {frag_zero};
   {{
     const int t_loc = lane16 >> 3;
     const int g_loc = lane16 & 7;
     const int h_q   = h_kv * kG + g_loc;
     if (t_loc < t_cnt) {{
       const size_t q_off = ((((size_t)b * kH + h_q) * kTmax + (t_base + t_loc)) * kD) + wave * 32;
-      q_reg0 = *reinterpret_cast<const half16_a16*>(q_buf + q_off + 0);
-      q_reg1 = *reinterpret_cast<const half16_a16*>(q_buf + q_off + 16);
+      q_reg0 = *reinterpret_cast<const {frag_load_t}*>(q_buf + q_off + 0{k_sub_off});
+      q_reg1 = *reinterpret_cast<const {frag_load_t}*>(q_buf + q_off + 16{k_sub_off});
     }}
   }}
 
@@ -1802,14 +1828,14 @@ extern "C" QSA_GLOBAL void QSA_LAUNCH_BOUNDS(256) {fn_name}(
       qsa_barrier();
 
       float8 s_part = {{0,0,0,0,0,0,0,0}};
-      half16 k_frag0 = *reinterpret_cast<const half16_a16*>(&sh.s_k[lane16][wave * 32 + 0]);
-      half16 k_frag1 = *reinterpret_cast<const half16_a16*>(&sh.s_k[lane16][wave * 32 + 16]);
+      {frag_t} k_frag0 = *reinterpret_cast<const {frag_load_t}*>(&sh.s_k[lane16][wave * 32 + 0{k_sub_off}]);
+      {frag_t} k_frag1 = *reinterpret_cast<const {frag_load_t}*>(&sh.s_k[lane16][wave * 32 + 16{k_sub_off}]);
       s_part = QSA_WMMA(q_reg0, k_frag0, s_part);
       s_part = QSA_WMMA(q_reg1, k_frag1, s_part);
       qsa_barrier();
 
       #pragma unroll
-      for (int j = 0; j < 8; ++j) sh.s_red[wave][j * 2 + half_w][lane16] = s_part[j];
+      for (int j = 0; j < 8; ++j) sh.s_red[wave][{s_red_row}][lane16] = s_part[j];
       qsa_barrier();
 
       const int lgrp    = lane16 >> 2;
@@ -1834,9 +1860,9 @@ extern "C" QSA_GLOBAL void QSA_LAUNCH_BOUNDS(256) {fn_name}(
       }}
       qsa_barrier();
 
-      half16 p_frag  = *reinterpret_cast<const half16_a16*>(&s_p[lane16][0]);
-      half16 vt0     = *reinterpret_cast<const half16_a16*>(&sh.s_vt[wave * 32 + 0  + lane16][0]);
-      half16 vt1     = *reinterpret_cast<const half16_a16*>(&sh.s_vt[wave * 32 + 16 + lane16][0]);
+      {frag_t} p_frag  = *reinterpret_cast<const {frag_load_t}*>(&s_p[lane16][0{k_sub_off}]);
+      {frag_t} vt0     = *reinterpret_cast<const {frag_load_t}*>(&sh.s_vt[wave * 32 + 0  + lane16][0{k_sub_off}]);
+      {frag_t} vt1     = *reinterpret_cast<const {frag_load_t}*>(&sh.s_vt[wave * 32 + 16 + lane16][0{k_sub_off}]);
       o_acc0 = QSA_WMMA(p_frag, vt0, o_acc0);
       o_acc1 = QSA_WMMA(p_frag, vt1, o_acc1);
       qsa_barrier();
@@ -1863,8 +1889,9 @@ def render_sparse_prefill_wmma_kqt_hip(
   kv_q8: bool = False,
   dense_mode: bool = False,
   fn_name: str | None = None,
+  rdna4: bool = False,
 ) -> tuple[str, tuple[int, int, int], tuple[int, int, int], str]:
-  """RDNA3 Wave32 FP16 WMMA Sparse/Dense Prefill Attention with kQT=8 (256 thr) or kQT=16 (512 thr)."""
+  """RDNA3/RDNA4 Wave32 FP16 WMMA Sparse/Dense Prefill Attention with kQT=8 (256 thr) or kQT=16 (512 thr)."""
   assert kqt in (8, 16)
   G = H // H_KV
   assert G == 8 and D == 256
@@ -1877,14 +1904,27 @@ def render_sparse_prefill_wmma_kqt_hip(
   sink_tag = "sink" if has_sink else "nosink"
   q8_tag = "_q8" if kv_q8 else ""
   mode_tag = "dn" if dense_mode else "sp"
+  arch_pfx = "rdna4" if rdna4 else "rdna3"
   if fn_name is None:
-    fn_name = f"rdna3_qsa_{mode_tag}_prefill_wmma_kqt{kqt}_{sink_tag}_B{B}_H{H}_HKV{H_KV}_TM{T_max}_D{D}_N{N_phys}_P{P}{q8_tag}"
+    fn_name = f"{arch_pfx}_qsa_{mode_tag}_prefill_wmma_kqt{kqt}_{sink_tag}_B{B}_H{H}_HKV{H_KV}_TM{T_max}_D{D}_N{N_phys}_P{P}{q8_tag}"
+
+  wmma_macro = (
+    "#define QSA_WMMA(a, b, c) __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12((a), (b), (c))"
+    if rdna4
+    else "#define QSA_WMMA(a, b, c) __builtin_amdgcn_wmma_f32_16x16x16_f16_w32((a), (b), (c))"
+  )
+  frag_t = "half8" if rdna4 else "half16"
+  frag_load_t = "half8" if rdna4 else "half16_a16"
+  frag_zero = "{0,0,0,0,0,0,0,0}" if rdna4 else "{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}"
+  k_sub_off = " + half_w * 8" if rdna4 else ""
+  s_red_row = "half_w * 8 + j" if rdna4 else "j * 2 + half_w"
 
   # Explicit unrolled softmax for j = 0..7 so o_acc0..o_acc7 use CONSTANT indices (0 scratch spill!)
   softmax_blocks = []
   for j in range(8):
+    q_row_expr = f"half_w * 8 + {j}" if rdna4 else f"{j * 2} + half_w"
     softmax_blocks.append(f"""        {{
-          const int q_row = {j * 2} + half_w;
+          const int q_row = {q_row_expr};
           const int t_loc = q_row >> 3;
           const int t_in_wg = qw * 2 + t_loc;
           const bool valid_kv = (t_in_wg < t_cnt) && (((kv_mask >> t_in_wg) & 1) != 0) && (kv_pos <= (sp_safe + t_base + t_in_wg));
@@ -1923,8 +1963,9 @@ def render_sparse_prefill_wmma_kqt_hip(
 
   epi_blocks = []
   for j in range(8):
+    q_row_expr = f"half_w * 8 + {j}" if rdna4 else f"{j * 2} + half_w"
     epi_blocks.append(f"""  {{
-    const int q_row = {j * 2} + half_w;
+    const int q_row = {q_row_expr};
     const int t_loc = q_row >> 3;
     const int g_loc = q_row & 7;
     const int t_in_wg = qw * 2 + t_loc;
@@ -2042,7 +2083,7 @@ extern "C" __attribute__((device, const)) size_t __ockl_get_group_id(unsigned in
 #define QSA_LAUNCH_BOUNDS(n) __attribute__((amdgpu_flat_work_group_size(1, n)))
 #define QSA_WPE8 __attribute__((amdgpu_waves_per_eu(8, 8)))
 #define QSA_SHARED __attribute__((shared, aligned(16)))
-#define QSA_WMMA(a, b, c) __builtin_amdgcn_wmma_f32_16x16x16_f16_w32((a), (b), (c))
+{wmma_macro}
 #define QSA_SCHED() __builtin_amdgcn_sched_barrier(0)
 #define QSA_UNIFORM(x) __builtin_amdgcn_readfirstlane(x)
 static inline QSA_DEVICE int qsa_tid() {{ return (int)__ockl_get_local_id(0); }}
@@ -2224,9 +2265,9 @@ extern "C" QSA_GLOBAL void QSA_LAUNCH_BOUNDS({nth}) QSA_WPE8 {fn_name}(
 #endif
         #pragma unroll 1
         for (int kk = 0; kk < 8; ++kk) {{
-          half16 q_frag = {{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}};
-          if (q_row_ok) q_frag = *reinterpret_cast<const half16_a16*>(q_cur + kk * 16);
-          half16 k_frag = *reinterpret_cast<const half16_a16*>(&S_K(lane16, dw * 128 + kk * 16));
+          {frag_t} q_frag = {frag_zero};
+          if (q_row_ok) q_frag = *reinterpret_cast<const {frag_load_t}*>(q_cur + kk * 16{k_sub_off});
+          {frag_t} k_frag = *reinterpret_cast<const {frag_load_t}*>(&S_K(lane16, dw * 128 + kk * 16{k_sub_off}));
           s_part = QSA_WMMA(q_frag, k_frag, s_part);
           QSA_SCHED();
         }}
@@ -2234,7 +2275,7 @@ extern "C" QSA_GLOBAL void QSA_LAUNCH_BOUNDS({nth}) QSA_WPE8 {fn_name}(
 {bar_after_qk}
       if (qw_active) {{
         #pragma unroll
-        for (int j = 0; j < 8; ++j) S_RED(qw, dw, j * 2 + half_w, lane16) = s_part[j];
+        for (int j = 0; j < 8; ++j) S_RED(qw, dw, {s_red_row}, lane16) = s_part[j];
       }}
       qsa_barrier();
 
@@ -2250,16 +2291,16 @@ extern "C" QSA_GLOBAL void QSA_LAUNCH_BOUNDS({nth}) QSA_WPE8 {fn_name}(
 
       // Stage 2b: P @ V via 8x WMMA per wave (skipped completely if !qw_active!)
       if (qw_active) {{
-        half16 p_frag = *reinterpret_cast<const half16_a16*>(&s_p[qw][lane16][0]);
+        {frag_t} p_frag = *reinterpret_cast<const {frag_load_t}*>(&s_p[qw][lane16][0{k_sub_off}]);
         const int d_off = dw * 128 + lane16;
-        o_acc0 = QSA_WMMA(p_frag, *reinterpret_cast<const half16_a16*>(&s_vt[d_off +   0][0]), o_acc0); QSA_SCHED();
-        o_acc1 = QSA_WMMA(p_frag, *reinterpret_cast<const half16_a16*>(&s_vt[d_off +  16][0]), o_acc1); QSA_SCHED();
-        o_acc2 = QSA_WMMA(p_frag, *reinterpret_cast<const half16_a16*>(&s_vt[d_off +  32][0]), o_acc2); QSA_SCHED();
-        o_acc3 = QSA_WMMA(p_frag, *reinterpret_cast<const half16_a16*>(&s_vt[d_off +  48][0]), o_acc3); QSA_SCHED();
-        o_acc4 = QSA_WMMA(p_frag, *reinterpret_cast<const half16_a16*>(&s_vt[d_off +  64][0]), o_acc4); QSA_SCHED();
-        o_acc5 = QSA_WMMA(p_frag, *reinterpret_cast<const half16_a16*>(&s_vt[d_off +  80][0]), o_acc5); QSA_SCHED();
-        o_acc6 = QSA_WMMA(p_frag, *reinterpret_cast<const half16_a16*>(&s_vt[d_off +  96][0]), o_acc6); QSA_SCHED();
-        o_acc7 = QSA_WMMA(p_frag, *reinterpret_cast<const half16_a16*>(&s_vt[d_off + 112][0]), o_acc7); QSA_SCHED();
+        o_acc0 = QSA_WMMA(p_frag, *reinterpret_cast<const {frag_load_t}*>(&s_vt[d_off +   0][0{k_sub_off}]), o_acc0); QSA_SCHED();
+        o_acc1 = QSA_WMMA(p_frag, *reinterpret_cast<const {frag_load_t}*>(&s_vt[d_off +  16][0{k_sub_off}]), o_acc1); QSA_SCHED();
+        o_acc2 = QSA_WMMA(p_frag, *reinterpret_cast<const {frag_load_t}*>(&s_vt[d_off +  32][0{k_sub_off}]), o_acc2); QSA_SCHED();
+        o_acc3 = QSA_WMMA(p_frag, *reinterpret_cast<const {frag_load_t}*>(&s_vt[d_off +  48][0{k_sub_off}]), o_acc3); QSA_SCHED();
+        o_acc4 = QSA_WMMA(p_frag, *reinterpret_cast<const {frag_load_t}*>(&s_vt[d_off +  64][0{k_sub_off}]), o_acc4); QSA_SCHED();
+        o_acc5 = QSA_WMMA(p_frag, *reinterpret_cast<const {frag_load_t}*>(&s_vt[d_off +  80][0{k_sub_off}]), o_acc5); QSA_SCHED();
+        o_acc6 = QSA_WMMA(p_frag, *reinterpret_cast<const {frag_load_t}*>(&s_vt[d_off +  96][0{k_sub_off}]), o_acc6); QSA_SCHED();
+        o_acc7 = QSA_WMMA(p_frag, *reinterpret_cast<const {frag_load_t}*>(&s_vt[d_off + 112][0{k_sub_off}]), o_acc7); QSA_SCHED();
       }}
 {bar_after_pv}
     }}
@@ -2412,19 +2453,21 @@ def run_rdna3_qsa_sparse_prefill(
   is_dyn_t = isinstance(T_real, UOp)
   dyn_gs_en = os.environ.get("RDNA3_QSA_DYN_GS", "1") != "0"
   if is_rdna3_qsa_sp_prefill_wmma_enabled() and (H // H_KV) == 8 and D == 256 and T_max >= 16:
+    rdna4 = _is_rdna4_device(dev)
+    arch_pfx = "rdna4" if rdna4 else "rdna3"
     kqt = rdna3_qsa_sp_prefill_kqt()
     if kqt in (8, 16):
-      fn_name = f"rdna3_qsa_{mode_tag}_prefill_wmma_kqt{kqt}_{'sink' if has_sink else 'nosink'}_B{B}_H{H}_HKV{H_KV}_TM{T_max}_D{D}_N{N_phys}_P{P}{q8_tag}"
+      fn_name = f"{arch_pfx}_qsa_{mode_tag}_prefill_wmma_kqt{kqt}_{'sink' if has_sink else 'nosink'}_B{B}_H{H}_HKV{H_KV}_TM{T_max}_D{D}_N{N_phys}_P{P}{q8_tag}"
       src, gsize_static, lsize, fn_name = render_sparse_prefill_wmma_kqt_hip(
         B=B, H=H, H_KV=H_KV, T_max=T_max, D=D, N_phys=N_phys, P=P,
-        kqt=kqt, has_sink=has_sink, kv_q8=kv_q8, dense_mode=dense_mode, fn_name=fn_name,
+        kqt=kqt, has_sink=has_sink, kv_q8=kv_q8, dense_mode=dense_mode, fn_name=fn_name, rdna4=rdna4,
       )
       gsize = (lambda bp, _k=kqt, _h=H_KV, _b=B: ((bp[-1] + (_k - 1)) // _k, _h, _b)) if (is_dyn_t and dyn_gs_en) else gsize_static
     else:
-      fn_name = f"rdna3_qsa_{mode_tag}_prefill_wmma_{'sink' if has_sink else 'nosink'}_B{B}_H{H}_HKV{H_KV}_TM{T_max}_D{D}_N{N_phys}_P{P}{q8_tag}"
+      fn_name = f"{arch_pfx}_qsa_{mode_tag}_prefill_wmma_{'sink' if has_sink else 'nosink'}_B{B}_H{H}_HKV{H_KV}_TM{T_max}_D{D}_N{N_phys}_P{P}{q8_tag}"
       src = render_sparse_prefill_wmma_hip(
         B=B, H=H, H_KV=H_KV, T_max=T_max, D=D, N_phys=N_phys, P=P,
-        has_sink=has_sink, kv_q8=kv_q8, dense_mode=dense_mode, fn_name=fn_name,
+        has_sink=has_sink, kv_q8=kv_q8, dense_mode=dense_mode, fn_name=fn_name, rdna4=rdna4,
       )
       lsize = (256, 1, 1)
       gsize = (lambda bp, _h=H_KV, _b=B: ((bp[-1] + 1) // 2, _h, _b)) if (is_dyn_t and dyn_gs_en) else ((T_max + 1) // 2, H_KV, B)
