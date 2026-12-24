@@ -1,0 +1,9 @@
+{
+ "source": "DeepSeek-V4.1-Flash-1214",
+ "weight_map": {
+  "layers.14.engram.embed.weight": "model-00048-of-00048.safetensors",
+  "layers.14.engram.embed.scale": "model-00048-of-00048.safetensors",
+  "layers.1.engram.embed.weight": "model-00047-of-00048.safetensors",
+  "layers.1.engram.embed.scale": "model-00047-of-00048.safetensors"
+ }
+}

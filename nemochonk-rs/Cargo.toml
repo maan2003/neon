@@ -1,0 +1,12 @@
+[package]
+name = "nemochonk-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-Python Rust /dev/kfd AOT + NVMe 3-tier MoE runtime for NemoChonk-Nano-95B-A7B-Preview"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,24 @@
+{
+ "method": "CP (arXiv:2610.21810) with QTIP HYB bitshift trellis",
+ "L": 16,
+ "K": 2,
+ "V": 2,
+ "Q": 9,
+ "row_dim": 256,
+ "steps_per_row": 128,
+ "tail_biting": true,
+ "viterbi_passes": 2,
+ "code_scale": 0.95,
+ "hash": "h=(s+1)*s; idx=(h>>6)&511; flip v[0] if (h>>15)&1",
+ "tlut_std": 0.9682458365518543,
+ "record": {
+  "codes": "uint16[32], MSB-first, QTIP pack_trellis layout",
+  "scale": "bfloat16, ||e||/||f(path)||"
+ },
+ "base_model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+ "base_revision": "8108c1f4",
+ "source_tensors": {
+  "1": "layers.1.engram.embed.{weight,scale} (FP8 E4M3 + E8M0 per 32)",
+  "14": "layers.14.engram.embed.{weight,scale} (FP8 E4M3 + E8M0 per 32)"
+ }
+}

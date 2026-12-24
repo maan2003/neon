@@ -21,3 +21,8 @@ qwen4-tg/tinygrad/
 *.log
 *.tmp
 .DS_Store
+
+# DSV4.1 AOT bundle build outputs and per-engineer target dirs
+dsv41-aot/
+dsv41-aot-*/
+target-*/

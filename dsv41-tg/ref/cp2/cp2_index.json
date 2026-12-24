@@ -1,0 +1,180 @@
+{
+ "format": "cp2-hyb-L16-K2-V2-Q9-tailbiting",
+ "tlut": "cp2_tlut.safetensors",
+ "layers": {
+  "1": {
+   "tensor_prefix": "layers.1.engram.embed.",
+   "rows": 384006168,
+   "dim": 256,
+   "shards": [
+    {
+     "file": "engram-cp2-L1-00-of-16.safetensors",
+     "row_start": 0,
+     "row_end": 24000386
+    },
+    {
+     "file": "engram-cp2-L1-01-of-16.safetensors",
+     "row_start": 24000386,
+     "row_end": 48000772
+    },
+    {
+     "file": "engram-cp2-L1-02-of-16.safetensors",
+     "row_start": 48000772,
+     "row_end": 72001158
+    },
+    {
+     "file": "engram-cp2-L1-03-of-16.safetensors",
+     "row_start": 72001158,
+     "row_end": 96001544
+    },
+    {
+     "file": "engram-cp2-L1-04-of-16.safetensors",
+     "row_start": 96001544,
+     "row_end": 120001930
+    },
+    {
+     "file": "engram-cp2-L1-05-of-16.safetensors",
+     "row_start": 120001930,
+     "row_end": 144002316
+    },
+    {
+     "file": "engram-cp2-L1-06-of-16.safetensors",
+     "row_start": 144002316,
+     "row_end": 168002702
+    },
+    {
+     "file": "engram-cp2-L1-07-of-16.safetensors",
+     "row_start": 168002702,
+     "row_end": 192003088
+    },
+    {
+     "file": "engram-cp2-L1-08-of-16.safetensors",
+     "row_start": 192003088,
+     "row_end": 216003474
+    },
+    {
+     "file": "engram-cp2-L1-09-of-16.safetensors",
+     "row_start": 216003474,
+     "row_end": 240003860
+    },
+    {
+     "file": "engram-cp2-L1-10-of-16.safetensors",
+     "row_start": 240003860,
+     "row_end": 264004246
+    },
+    {
+     "file": "engram-cp2-L1-11-of-16.safetensors",
+     "row_start": 264004246,
+     "row_end": 288004632
+    },
+    {
+     "file": "engram-cp2-L1-12-of-16.safetensors",
+     "row_start": 288004632,
+     "row_end": 312005018
+    },
+    {
+     "file": "engram-cp2-L1-13-of-16.safetensors",
+     "row_start": 312005018,
+     "row_end": 336005404
+    },
+    {
+     "file": "engram-cp2-L1-14-of-16.safetensors",
+     "row_start": 336005404,
+     "row_end": 360005790
+    },
+    {
+     "file": "engram-cp2-L1-15-of-16.safetensors",
+     "row_start": 360005790,
+     "row_end": 384006168
+    }
+   ]
+  },
+  "14": {
+   "tensor_prefix": "layers.14.engram.embed.",
+   "rows": 384016682,
+   "dim": 256,
+   "shards": [
+    {
+     "file": "engram-cp2-L14-00-of-16.safetensors",
+     "row_start": 0,
+     "row_end": 24001043
+    },
+    {
+     "file": "engram-cp2-L14-01-of-16.safetensors",
+     "row_start": 24001043,
+     "row_end": 48002086
+    },
+    {
+     "file": "engram-cp2-L14-02-of-16.safetensors",
+     "row_start": 48002086,
+     "row_end": 72003129
+    },
+    {
+     "file": "engram-cp2-L14-03-of-16.safetensors",
+     "row_start": 72003129,
+     "row_end": 96004172
+    },
+    {
+     "file": "engram-cp2-L14-04-of-16.safetensors",
+     "row_start": 96004172,
+     "row_end": 120005215
+    },
+    {
+     "file": "engram-cp2-L14-05-of-16.safetensors",
+     "row_start": 120005215,
+     "row_end": 144006258
+    },
+    {
+     "file": "engram-cp2-L14-06-of-16.safetensors",
+     "row_start": 144006258,
+     "row_end": 168007301
+    },
+    {
+     "file": "engram-cp2-L14-07-of-16.safetensors",
+     "row_start": 168007301,
+     "row_end": 192008344
+    },
+    {
+     "file": "engram-cp2-L14-08-of-16.safetensors",
+     "row_start": 192008344,
+     "row_end": 216009387
+    },
+    {
+     "file": "engram-cp2-L14-09-of-16.safetensors",
+     "row_start": 216009387,
+     "row_end": 240010430
+    },
+    {
+     "file": "engram-cp2-L14-10-of-16.safetensors",
+     "row_start": 240010430,
+     "row_end": 264011473
+    },
+    {
+     "file": "engram-cp2-L14-11-of-16.safetensors",
+     "row_start": 264011473,
+     "row_end": 288012516
+    },
+    {
+     "file": "engram-cp2-L14-12-of-16.safetensors",
+     "row_start": 288012516,
+     "row_end": 312013559
+    },
+    {
+     "file": "engram-cp2-L14-13-of-16.safetensors",
+     "row_start": 312013559,
+     "row_end": 336014602
+    },
+    {
+     "file": "engram-cp2-L14-14-of-16.safetensors",
+     "row_start": 336014602,
+     "row_end": 360015645
+    },
+    {
+     "file": "engram-cp2-L14-15-of-16.safetensors",
+     "row_start": 360015645,
+     "row_end": 384016682
+    }
+   ]
+  }
+ }
+}

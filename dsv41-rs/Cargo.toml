@@ -1,0 +1,12 @@
+[package]
+name = "dsv41-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-Python Rust /dev/kfd AOT + CP2 Engram + Variable-K NVMe 3-tier MoE runtime for DeepSeek-V4.1-Flash-1214"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
